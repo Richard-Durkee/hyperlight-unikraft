@@ -32,7 +32,7 @@ Between host entries the guest is never *running*: when every guest thread is bl
 
 Threading works — create, join, locks, events, and thread pools all function correctly.  A call returns when its main code returns; a thread it started, daemon or not, is left behind and keeps making progress on the steps that follow. `asyncio` works too: its event loop's self-pipe is an `AF_UNIX` `socketpair()`, served by the kernel's `posix-unixsocket` (see `examples/python/asyncio_demo.py`).
 
-A CPU-bound thread that never yields will starve all other threads because there is no preemption.
+A CPU-bound thread that never yields will starve all other threads because there is no preemption.  It also holds back host calls: other threads' async calls reach the host only when every thread blocks, and their results arrive only then.  With [overlapped host reads](fs.md#overlapping-reads-with-compute-prototype), a hostfs read is sent to the host and started there before the reading thread parks, so it can progress while another thread computes.  Its result still waits for the computing thread to block.
 
 ## Multiprocess
 

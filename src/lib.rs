@@ -1352,6 +1352,9 @@ pub(crate) struct GuestConfig {
     /// The guest's output, captured by the HostWrite and HostWriteErr
     /// callbacks.
     console: Arc<Console>,
+    /// Overlap host filesystem reads with guest compute (see
+    /// [`SandboxBuilder::overlap_host_io`]).
+    overlap_host_io: bool,
     /// NUL-separated KEY=VALUE pairs for guest env vars.
     env_str: Arc<Mutex<String>>,
     /// The guest's `/etc/resolv.conf`, written by the kernel at boot and on
@@ -1414,6 +1417,7 @@ impl GuestConfig {
             initrd_size,
             mounts,
             console: Arc::default(),
+            overlap_host_io: false,
             env_str: Arc::new(Mutex::new(String::new())),
             resolv_conf: Arc::new(Mutex::new(String::new())),
             net,
@@ -1438,6 +1442,11 @@ impl GuestConfig {
     /// Where the guest's output goes; set before [`register`](Self::register).
     fn with_console(mut self, console: Console) -> Self {
         self.console = Arc::new(console);
+        self
+    }
+
+    fn with_overlap_host_io(mut self, on: bool) -> Self {
+        self.overlap_host_io = on;
         self
     }
 
@@ -1853,11 +1862,13 @@ impl GuestConfig {
             .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
         let prof = self.profile.clone();
         let console = self.console.clone();
+        let start_filesystem =
+            self.overlap_host_io && std::env::var_os("HLUK_OVERLAP_LAZY").is_none_or(|v| v != "1");
         target.register_host_function(
             "AsyncHostCallBatch",
             move |bytes: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
                 let _profile = prof.host("AsyncHostCallBatch");
-                async_batch::submit(
+                async_batch::submit_with(
                     &bytes,
                     &table,
                     &net,
@@ -1866,6 +1877,9 @@ impl GuestConfig {
                     &console,
                     &prof,
                     false,
+                    // HLUK_OVERLAP_LAZY=1 keeps host futures lazy (ablation:
+                    // pipelined reads and kicks without the early start).
+                    start_filesystem,
                 )
                 .map_err(|error| HyperlightError::Error(error.to_string()))
             },
@@ -2308,6 +2322,17 @@ fn fstab_arg(mounts: &[Mount]) -> Result<String> {
     Ok(format!(" vfs.fstab=[{entries}]"))
 }
 
+/// The default of [`SandboxBuilder::overlap_host_io`]: on with
+/// `HLUK_OVERLAP_HOST_IO=1` (prototype switch; any other value is off). The kernel pipelines hostfs
+/// reads and sends them to the host as soon as another guest thread can run
+/// (`hostfs.overlap=1` on its cmdline, read at boot), and the host starts
+/// filesystem operations when they are submitted rather than after the VM
+/// entry, so host reads overlap guest compute.
+pub(crate) fn overlap_host_io() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HLUK_OVERLAP_HOST_IO").is_some_and(|v| v == "1"))
+}
+
 /// MiB to bytes, saturating: a size that overflows is larger than any
 /// hyperlight accepts, so it is rejected as too big, against the maximum
 /// memory size.
@@ -2332,6 +2357,7 @@ fn assemble_sandbox(
     host_functions: HostFunctionTable,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     console: Console,
+    overlap: bool,
 ) -> Result<(UninitializedSandbox, GuestConfig)> {
     let scratch_size = mb_to_bytes(scratch_mb);
     info!(scratch_mb, "guest memory");
@@ -2380,6 +2406,9 @@ fn assemble_sandbox(
     let mut cmdline = "unikraft-hyperlight".to_string();
 
     cmdline.push_str(&fstab_arg(&mounts)?);
+    if overlap && !mounts.is_empty() {
+        cmdline.push_str(" hostfs.overlap=1");
+    }
 
     // Entry point path.  The `--` separator is needed only when there
     // are kernel params (like vfs.fstab) before it — uklibparam strips
@@ -2406,7 +2435,8 @@ fn assemble_sandbox(
         listen_redirect,
     )
     .with_host_functions(host_functions)
-    .with_console(console);
+    .with_console(console)
+    .with_overlap_host_io(overlap);
 
     config.register(&mut usandbox)?;
 
@@ -2459,6 +2489,7 @@ pub struct SandboxBuilder {
     resolv_conf: Option<String>,
     host_functions: std::collections::BTreeMap<String, RegisteredHostFunction>,
     profile: Option<bool>,
+    overlap_host_io: Option<bool>,
     output_limit: usize,
     echo_output: bool,
     console_terminal: bool,
@@ -2490,6 +2521,7 @@ impl SandboxBuilder {
             resolv_conf: None,
             host_functions: std::collections::BTreeMap::new(),
             profile: None,
+            overlap_host_io: None,
             output_limit: usize::MAX,
             echo_output: true,
             console_terminal: false,
@@ -2670,6 +2702,18 @@ impl SandboxBuilder {
     /// Also on with `HLUK_PROFILE=1`; `profile(false)` overrides that.
     pub fn profile(mut self, on: bool) -> Self {
         self.profile = Some(on);
+        self
+    }
+
+    /// Prototype: overlap host filesystem reads with guest compute.  A
+    /// fresh guest's kernel pipelines each hostfs `read()` (`hostfs.overlap=1`
+    /// on its cmdline; a snapshot keeps the setting it booted with) and
+    /// sends the chunks to the host as soon as another guest thread can
+    /// run, and the host starts filesystem operations when they are
+    /// submitted.  Also on with `HLUK_OVERLAP_HOST_IO=1`;
+    /// `overlap_host_io(false)` overrides that.
+    pub fn overlap_host_io(mut self, on: bool) -> Self {
+        self.overlap_host_io = Some(on);
         self
     }
 
@@ -2876,12 +2920,14 @@ impl SandboxBuilder {
             resolv_conf,
             host_functions,
             profile,
+            overlap_host_io: overlap,
             output_limit,
             echo_output,
             console_terminal,
             guest_log_level,
             on_interrupt_handle,
         } = self;
+        let overlap = overlap.unwrap_or_else(overlap_host_io);
         // The empty name asks for the list of functions, one per line, so
         // neither it nor a line break can be in a function's name.
         if let Some(name) = host_functions
@@ -2919,6 +2965,7 @@ impl SandboxBuilder {
                     host_functions,
                     guest_log_level,
                     Console::new(output_limit, echo_output, console_terminal),
+                    overlap,
                 )?;
                 if let Some(on) = profile {
                     cfg.profile.set_enabled(on);
@@ -2972,6 +3019,7 @@ impl SandboxBuilder {
                     host_functions,
                     guest_log_level,
                     Console::new(output_limit, echo_output, console_terminal),
+                    overlap,
                 )?;
                 // Before the boot: the kernel fetches the environment once
                 // on its way to main(), so an entry-point program starts
@@ -3797,6 +3845,7 @@ fn restore_snapshot(
     host_functions: HostFunctionTable,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     console: Console,
+    overlap: bool,
 ) -> Result<(Sandbox, GuestConfig)> {
     // The snapshot's own layout sizes the guest; the config carries the
     // size the snapshot recorded, if it did.
@@ -3811,7 +3860,8 @@ fn restore_snapshot(
         listen_redirect,
     )
     .with_host_functions(host_functions)
-    .with_console(console);
+    .with_console(console)
+    .with_overlap_host_io(overlap);
     let mut hf = HostFunctions::default();
     config.register(&mut hf)?;
 

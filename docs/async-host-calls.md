@@ -42,7 +42,10 @@ Halt-return submissions use guest-assigned IDs with the high bit set; the guest
 counter is snapshotted. Restore drops old host operations and interrupts old
 guest waiters before accepting new work, so counter rollback cannot deliver
 an old timeline's reply. Overflow and more than 1024 outstanding operations fail
-explicitly before invoking the handler. Argument and result limits are unchanged.
+explicitly before invoking the handler. The host counts the replies of the
+entry in progress until the entry returns, though their guest waiters may
+be gone. So the guest keeps at most 1024 - 64 (one completion batch) of its
+own waiters, and refuses more with `ENOBUFS`. Argument and result limits are unchanged.
 
 ### Batched submissions
 
@@ -54,7 +57,10 @@ reports; older hosts are not supported.
 The guest copies the encoded request into owned queue
 storage and parks the caller **before any submission exit**. The queue flushes
 when the scheduler becomes idle, when 64 requests are queued and another
-arrives, or when the next request exceeds the byte budget. Requests too large
+arrives, or when the next request exceeds the byte budget. With
+[overlapped host reads](fs.md#overlapping-reads-with-compute-prototype), a
+pipelined hostfs read also flushes it right after queuing its chunks if
+another thread can run. Requests too large
 for the batch envelope use the original immediate submission path. The queue
 uses at most `hl_hcall_max_payload()` bytes, including framing.
 

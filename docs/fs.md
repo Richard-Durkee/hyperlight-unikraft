@@ -70,6 +70,16 @@ Each mount corresponds to a `cap_std::fs::Dir` on the host side.  The guest kern
 
 Reads and writes are transferred in chunks: the host's preferred size (`GetHostFsChunkSize`, 64 KiB), or less if one host call cannot carry that much — the guest reads the limit out of the virtqueue pool sizes the host chose.
 
+### Overlapping reads with compute (prototype)
+
+`SandboxBuilder::overlap_host_io(true)`, or `HLUK_OVERLAP_HOST_IO=1` for any sandbox the process boots (`hluk run` included), lets one guest thread's reads progress while another computes. It does three things:
+
+- **Pipelined reads.** The kernel (`hostfs.overlap=1` on its command line) queues up to 64 chunks of a `read()` at once (4 MiB with 64 KiB chunks) instead of one at a time, and copies them out in order. Each chunk lands in a buffer the read owns, so nothing past the count `read()` returns reaches the caller's buffer. As before, a short chunk ends the `read()` there, and the next one continues from that offset. Once a read stops (end of file, a short chunk, an error), its remaining chunks are cancelled rather than awaited. A window takes at most half of the guest's free async calls, and windows together at most half of the guest's limit (see [async host calls](async-host-calls.md#batched-submissions)). With too few to spare, a read falls back to one chunk at a time.
+- **Early submission.** After queuing a window, the kernel sends the queue to the host at once, with one `AsyncHostCallBatch` exit, when another guest thread can run. Otherwise the scheduler goes idle right away and the idle report carries the queue anyway.
+- **Early start.** The host polls each filesystem operation in such a batch once, inside the exit. A local-directory mount then starts the read on Tokio's blocking pool while the guest keeps computing. This also applies to writes, and to custom `FsBackend`s, whose first poll then runs on the thread driving the vCPU.
+
+Completions still arrive at the next idle boundary. A thread that computes without blocking still keeps them out, since there is no preemption. A restored snapshot keeps the `hostfs.overlap` setting its guest booted with, whatever the restoring sandbox asks for. The host side follows the restoring sandbox.
+
 Paths travel to the host as UTF-8 strings: a name that is not UTF-8 fails with `EILSEQ`, and a host file whose name is not UTF-8 lists with U+FFFD in its place (and cannot be opened by that name). The path below the mount's root is at most 1,023 bytes; a longer one fails with `ENAMETOOLONG`.
 
 Limits of the protocol as it stands.  A directory listing is one host call, so a directory whose names do not fit in it (about 3,000 entries) does not list: `readdir` fails with `EOVERFLOW` and the guest goes on (TODO: page `fs_list`).  `stat` carries the size, the kind, the host's mode bits (on Windows `755`, or `555` for a read-only file) and the access, modification and status change times; a symlink reads as the file it points at (TODO: an `lstat`).

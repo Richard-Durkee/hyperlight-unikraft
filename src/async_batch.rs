@@ -201,6 +201,46 @@ pub(crate) fn submit(
     profile: &Arc<crate::profile::Profile>,
     yielding: bool,
 ) -> anyhow::Result<Vec<u8>> {
+    submit_with(
+        bytes, table, net, inbox, filesystem, console, profile, yielding, false,
+    )
+}
+
+/// Poll a filesystem operation once, now, inside the guest's VM exit, so
+/// that work it hands to another thread (the local-directory backend's
+/// blocking pool) starts while the guest goes on running.  Without a Tokio
+/// runtime on this thread (boot, `submit`) it stays lazy.  A noop waker is
+/// enough: the engine polls the future again, with its own waker, before
+/// waiting on it.
+fn start_filesystem_operation(mut operation: hostfs::BatchOperation) -> hostfs::BatchOperation {
+    use std::task::{Context, Poll, Waker};
+    if tokio::runtime::Handle::try_current().is_err() {
+        return operation;
+    }
+    match operation
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(result) => Box::pin(std::future::ready(result)),
+        Poll::Pending => operation,
+    }
+}
+
+/// [`submit`], optionally starting filesystem operations at submission
+/// (`start_filesystem`, the host side of `HLUK_OVERLAP_HOST_IO`) instead of
+/// when the driver next polls the engine after the VM entry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_with(
+    bytes: &[u8],
+    table: &HostFunctionTable,
+    net: &Arc<hostnet::Net>,
+    inbox: &Arc<Mutex<async_calls::Inbox>>,
+    filesystem: &hostfs::BatchFunctions,
+    console: &Arc<crate::Console>,
+    profile: &Arc<crate::profile::Profile>,
+    yielding: bool,
+    start_filesystem: bool,
+) -> anyhow::Result<Vec<u8>> {
     // Validate the entire batch and reserve capacity before any side effect.
     let Batch {
         requests,
@@ -227,6 +267,11 @@ pub(crate) fn submit(
                 }),
             },
             Request::Filesystem(operation) => {
+                let operation = if start_filesystem && !yielding {
+                    start_filesystem_operation(operation)
+                } else {
+                    operation
+                };
                 let id = inbox
                     .lock()
                     .unwrap()

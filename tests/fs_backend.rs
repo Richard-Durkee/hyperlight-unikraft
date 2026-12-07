@@ -18,6 +18,9 @@ struct Memory {
     /// Path → contents; `None` for a directory.  The root is implicit.
     nodes: Mutex<BTreeMap<String, Option<Vec<u8>>>>,
     read_hook: Mutex<Option<ReadHook>>,
+    /// At most this many bytes per read: a backend that returns short
+    /// reads in the middle of a file, as a pipe or FUSE file can.
+    read_cap: Mutex<Option<usize>>,
 }
 
 impl Memory {
@@ -26,6 +29,7 @@ impl Memory {
             quota,
             nodes: Mutex::default(),
             read_hook: Mutex::default(),
+            read_cap: Mutex::default(),
         })
     }
 
@@ -64,7 +68,10 @@ impl FsBackend for Memory {
             }
             let data = self.file(path)?;
             let start = (offset as usize).min(data.len());
-            let n = buf.len().min(data.len() - start);
+            let mut n = buf.len().min(data.len() - start);
+            if let Some(cap) = *self.read_cap.lock().unwrap() {
+                n = n.min(cap);
+            }
             buf[..n].copy_from_slice(&data[start..start + n]);
             Ok(n)
         })
@@ -525,4 +532,324 @@ impl Memory {
     fn used_now(&self) -> u64 {
         Self::used(&self.nodes.lock().unwrap())
     }
+}
+
+/// The bytes the test files hold, as `PATTERN_PY` rebuilds them in the guest.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 7 % 251) as u8).collect()
+}
+
+const PATTERN_PY: &str = "def pattern(n):\n    return bytes(i * 7 % 251 for i in range(n))\n";
+
+/// Hold every read on the host until `hold` after the first arrives, so the
+/// reads a guest has in flight are outstanding together, and count the
+/// most held at once: 1 for a read that sends one chunk at a time.
+fn hold_reads(memory: &Memory, hold: std::time::Duration) -> Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let held = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(std::sync::OnceLock::<tokio::time::Instant>::new());
+    let peak = most.clone();
+    *memory.read_hook.lock().unwrap() = Some(Arc::new(move |_, _| {
+        let (held, most) = (held.clone(), peak.clone());
+        let at = *release.get_or_init(|| tokio::time::Instant::now() + hold);
+        Box::pin(async move {
+            most.fetch_max(held.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            tokio::time::sleep_until(at).await;
+            held.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }));
+    most
+}
+
+/// A guest with `overlap_host_io` and the backend mounted read-only.
+fn overlap_sandbox(memory: Arc<Memory>, scratch_mb: usize) -> hyperlight_unikraft::AppSandbox {
+    SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(scratch_mb)
+        .overlap_host_io(true)
+        .mount(Mount::backend(memory, "/mnt/mem", true))
+        .boot()
+        .unwrap()
+}
+
+/// A backend that returns fewer bytes than asked for in the middle of a
+/// file, while the pipelined read has later chunks in flight.  read()
+/// returns the bytes up to the short chunk and leaves the rest of the
+/// caller's buffer alone; reading on gets the whole file.
+#[tokio::test]
+async fn pipelined_read_stops_at_a_short_chunk() {
+    use std::sync::atomic::Ordering;
+    let memory = Memory::new(1 << 20);
+    memory.write("f", Some(0), &pattern(300_000)).await.unwrap();
+    *memory.read_cap.lock().unwrap() = Some(40_000);
+    let most = hold_reads(&memory, std::time::Duration::from_millis(200));
+    let mut sandbox = overlap_sandbox(memory, 256);
+    let script = PATTERN_PY.to_owned()
+        + r#"
+import os
+want = pattern(300000)
+fd = os.open('/mnt/mem/f', os.O_RDONLY)
+buf = bytearray(b'\xaa' * 300000)
+n = os.readv(fd, [buf])
+print('first', n, bytes(buf[:n]) == want[:n], buf[n:] == bytearray(b'\xaa' * (300000 - n)))
+os.lseek(fd, 0, 0)
+got = b''
+while True:
+    c = os.read(fd, 1 << 20)
+    if not c:
+        break
+    got += c
+print('whole', got == want)
+"#;
+    sandbox.run(script).await.unwrap();
+    let out = sandbox.drain_output();
+    assert!(out.contains("first 40000 True True"), "{out:?}");
+    assert!(out.contains("whole True"), "{out:?}");
+    let most = most.load(Ordering::SeqCst);
+    assert!(
+        most > 1,
+        "the read was not pipelined: {most} chunk(s) in flight"
+    );
+}
+
+/// End of file partway through a window: full chunks, then a short one or
+/// an empty one.  read() returns exactly the file's bytes, leaves the rest
+/// of the buffer alone, and the next read() returns 0.
+#[tokio::test]
+async fn pipelined_read_stops_at_end_of_file_inside_a_window() {
+    use std::sync::atomic::Ordering;
+    const CHUNK: usize = 64 * 1024;
+    let memory = Memory::new(4 << 20);
+    // Three full chunks and a short fourth; exactly three full chunks.
+    memory
+        .write("short", Some(0), &pattern(3 * CHUNK + 1000))
+        .await
+        .unwrap();
+    memory
+        .write("even", Some(0), &pattern(3 * CHUNK))
+        .await
+        .unwrap();
+    let most = hold_reads(&memory, std::time::Duration::from_millis(200));
+    let mut sandbox = overlap_sandbox(memory, 256);
+    let script = PATTERN_PY.to_owned()
+        + r#"
+import os
+for name, size in (('short', 3 * 65536 + 1000), ('even', 3 * 65536)):
+    want = pattern(size)
+    fd = os.open('/mnt/mem/' + name, os.O_RDONLY)
+    buf = bytearray(b'\xaa' * (1 << 20))
+    n = os.readv(fd, [buf])
+    rest = buf[n:] == bytearray(b'\xaa' * ((1 << 20) - n))
+    print(name, n == size, bytes(buf[:n]) == want, rest, len(os.read(fd, 1 << 20)))
+    os.close(fd)
+"#;
+    sandbox.run(script).await.unwrap();
+    let out = sandbox.drain_output();
+    assert!(out.contains("short True True True 0"), "{out:?}");
+    assert!(out.contains("even True True True 0"), "{out:?}");
+    let most = most.load(Ordering::SeqCst);
+    assert!(
+        most > 1,
+        "the read was not pipelined: {most} chunk(s) in flight"
+    );
+}
+
+/// Many threads reading different files at once (reads of one file are
+/// serialized), each read held on the host, so their calls are outstanding
+/// together: more than the guest's 1024 async calls if every read queued
+/// all its chunks.  All reads return the right bytes, console output still
+/// gets through, and each reader had more than one chunk in flight.
+#[tokio::test]
+async fn concurrent_readers_near_the_async_call_limit() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let memory = Memory::new(100 << 20);
+    let data = pattern(2 << 20);
+    for i in 0..40 {
+        memory
+            .write(&format!("f{i}"), Some(0), &data)
+            .await
+            .unwrap();
+    }
+    let most = hold_reads(&memory, Duration::from_secs(1));
+    let mut sandbox = overlap_sandbox(memory, 512);
+    let script = PATTERN_PY.to_owned()
+        + r#"
+import os, threading
+want = pattern(2 << 20)
+results = []
+def read(i):
+    fd = os.open('/mnt/mem/f%d' % i, os.O_RDONLY)
+    got = b''
+    while len(got) < len(want):
+        c = os.pread(fd, len(want) - len(got), len(got))
+        if not c:
+            break
+        got += c
+    os.close(fd)
+    print('reader', i, 'done', flush=True)
+    results.append(got == want)
+threads = [threading.Thread(target=read, args=(i,)) for i in range(40)]
+for t in threads: t.start()
+for t in threads: t.join()
+print('readers', len(results), all(results))
+"#;
+    tokio::time::timeout(Duration::from_secs(300), sandbox.run(script))
+        .await
+        .unwrap()
+        .unwrap();
+    let out = sandbox.drain_output();
+    assert!(out.contains("readers 40 True"), "{out:?}");
+    assert_eq!(out.matches(" done").count(), 40, "{out:?}");
+    let most = most.load(Ordering::SeqCst);
+    eprintln!("most reads held at once: {most}");
+    assert!(
+        most > 40,
+        "reads were not pipelined: {most} held at once for 40 readers"
+    );
+}
+
+/// Window readers plus calls that are not windows: 48 threads printing 50
+/// lines each and one opening and closing a file 500 times.  Every window completes at
+/// once when the host releases the reads, and readers queue new windows in
+/// the same entries as those completions arrive, while the other calls go
+/// on.  Nothing pushes the host past its outstanding-call limit: no crash,
+/// all bytes right, every line printed.
+#[tokio::test]
+async fn window_readers_and_other_calls_share_the_async_limit() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let memory = Memory::new(100 << 20);
+    let data = pattern(1 << 20);
+    for i in 0..96 {
+        memory
+            .write(&format!("f{i}"), Some(0), &data)
+            .await
+            .unwrap();
+    }
+    let most = hold_reads(&memory, Duration::from_millis(500));
+    let mut sandbox = overlap_sandbox(memory, 512);
+    let script = PATTERN_PY.to_owned()
+        + r#"
+import os, threading
+want = pattern(1 << 20)
+results = []
+def read(i):
+    for _ in range(3):
+        fd = os.open('/mnt/mem/f%d' % i, os.O_RDONLY)
+        got = b''
+        while len(got) < len(want):
+            # 1 MiB preads: 16-chunk windows, queued again as others
+            # complete.  96 readers want more chunks than there are calls,
+            # so some read one chunk at a time, outside any window.
+            c = os.pread(fd, len(want) - len(got), len(got))
+            if not c:
+                break
+            got += c
+        os.close(fd)
+        results.append(got == want)
+def talk(t):
+    for n in range(50):
+        print('tick', t, n, flush=True)
+def churn():
+    for n in range(500):
+        os.close(os.open('/mnt/mem/f0', os.O_RDONLY))
+    print('opens done', flush=True)
+threads = [threading.Thread(target=talk, args=(t,)) for t in range(48)]
+threads.append(threading.Thread(target=churn))
+threads += [threading.Thread(target=read, args=(i,)) for i in range(96)]
+for t in threads: t.start()
+for t in threads: t.join()
+print('reads', len(results), all(results))
+"#;
+    tokio::time::timeout(Duration::from_secs(300), sandbox.run(script))
+        .await
+        .unwrap()
+        .unwrap();
+    let out = sandbox.drain_output();
+    assert!(out.contains("reads 288 True"), "{out:?}");
+    for t in 0..48 {
+        for n in 0..50 {
+            assert!(
+                out.contains(&format!("tick {t} {n}\n")),
+                "lost console line {t} {n}"
+            );
+        }
+    }
+    assert!(out.contains("opens done"), "{out:?}");
+    let most = most.load(Ordering::SeqCst);
+    eprintln!("most reads held at once: {most}");
+    assert!(
+        most > 96,
+        "reads were not pipelined: {most} held at once for 96 readers"
+    );
+}
+
+/// The chunks queued after a short one are cancelled, not awaited: the
+/// backend never answers them, and read() returns anyway.
+#[tokio::test]
+async fn pipelined_read_cancels_chunks_after_a_short_one() {
+    use std::time::Duration;
+    const CHUNK: u64 = 64 * 1024;
+    let memory = Memory::new(1 << 20);
+    memory.write("f", Some(0), &pattern(300_000)).await.unwrap();
+    *memory.read_cap.lock().unwrap() = Some(40_000);
+    *memory.read_hook.lock().unwrap() = Some(Arc::new(|_, offset| {
+        if offset >= CHUNK {
+            Box::pin(std::future::pending())
+        } else {
+            Box::pin(async { Ok(()) })
+        }
+    }));
+    let mut sandbox = overlap_sandbox(memory, 256);
+    let script = r#"
+import os
+fd = os.open('/mnt/mem/f', os.O_RDONLY)
+buf = bytearray(300000)
+print('first', os.readv(fd, [buf]))
+"#;
+    tokio::time::timeout(Duration::from_secs(60), sandbox.run(script))
+        .await
+        .expect("read() waited for chunks past the short one")
+        .unwrap();
+    let out = sandbox.drain_output();
+    assert!(out.contains("first 40000"), "{out:?}");
+}
+
+/// An error partway through a window fails the read() with that error, and
+/// the chunks after it are cancelled, not awaited.
+#[tokio::test]
+async fn pipelined_read_error_mid_window() {
+    use std::time::Duration;
+    const CHUNK: u64 = 64 * 1024;
+    let memory = Memory::new(1 << 20);
+    memory.write("f", Some(0), &pattern(600_000)).await.unwrap();
+    *memory.read_hook.lock().unwrap() = Some(Arc::new(|_, offset| {
+        if offset == 2 * CHUNK {
+            Box::pin(async { Err(io::ErrorKind::PermissionDenied.into()) })
+        } else if offset > 2 * CHUNK {
+            Box::pin(std::future::pending())
+        } else {
+            Box::pin(async { Ok(()) })
+        }
+    }));
+    let mut sandbox = overlap_sandbox(memory, 256);
+    let script = r#"
+import errno, os
+fd = os.open('/mnt/mem/f', os.O_RDONLY)
+buf = bytearray(600000)
+try:
+    print('read', os.readv(fd, [buf]))
+except OSError as e:
+    print('error', errno.errorcode.get(e.errno, e.errno))
+"#;
+    tokio::time::timeout(Duration::from_secs(60), sandbox.run(script))
+        .await
+        .expect("read() waited for chunks past the failed one")
+        .unwrap();
+    let out = sandbox.drain_output();
+    assert!(out.contains("error EACCES"), "{out:?}");
 }
