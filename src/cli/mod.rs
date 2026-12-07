@@ -155,9 +155,19 @@ pub struct RunArgs {
 
     /// Print where the time went, host side, when the run ends: each VM
     /// entry (guest and host function time, VM exits), each host function,
-    /// boot and restore. Also HLUK_PROFILE=1.
-    #[arg(long)]
-    profile: bool,
+    /// boot and restore. Also HLUK_PROFILE=1. `--profile=guest` adds what
+    /// the guest kernel counted per entry: page faults (copy-on-write and
+    /// demand, pages mapped, time) and system calls (by name, time). Also
+    /// HLUK_PROFILE=guest.
+    #[arg(
+        long,
+        value_name = "WHAT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "host",
+        value_parser = ["host", "guest"]
+    )]
+    profile: Option<String>,
 
     /// Mount a host directory into the guest filesystem.
     /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
@@ -1373,8 +1383,8 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
         }
     };
     builder = builder.mounts(mounts);
-    if args.profile {
-        builder = builder.profile(true);
+    if let Some(what) = &args.profile {
+        builder = builder.profile(true).profile_guest(what == "guest");
     }
     if let Some(policy) = policy {
         builder = builder.network(policy);

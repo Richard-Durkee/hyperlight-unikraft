@@ -67,7 +67,7 @@ pub use net_policy::{
     AllowList, BlockList, Destination, Filter, ListenPorts, NetworkFilter, NetworkPolicy,
     ResolveError,
 };
-pub use profile::Profile;
+pub use profile::{GuestCounters, Profile, SyscallCounters};
 
 // ── Errors ──────────────────────────────────────────────────────────────
 
@@ -1680,6 +1680,23 @@ impl GuestConfig {
             },
         )?;
 
+        // ── Guest counters ────────────────────────────────────────
+        // What the kernel counted during an entry (page faults, system
+        // calls), sent at its end when the profile asked for it.  Its own
+        // time is host function time, but it is not one of the workload's
+        // exits.
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GuestProfile",
+            move |bytes: Vec<u8>| -> hyperlight_host::Result<i32> {
+                let _profile = prof.host_uncounted("GuestProfile");
+                if let Err(error) = prof.add_guest_report(&bytes) {
+                    debug!(%error, "guest profile report dropped");
+                }
+                Ok(0)
+            },
+        )?;
+
         // ── Environment variables ─────────────────────────────────
         let env_str = self.env_str.clone();
         let prof = self.profile.clone();
@@ -1695,7 +1712,8 @@ impl GuestConfig {
         // What a restored guest asks its new host for on `resume`, in one
         // exit rather than three: the wall clock (u64 ns), then the mount
         // table and the resolver configuration, each a u32 length and its
-        // bytes, as GetMounts and GetResolvConf answer them.
+        // bytes, as GetMounts and GetResolvConf answer them, then a byte
+        // of flags (bit 0: the guest counters of `--profile=guest`).
         let mounts = fstab;
         let resolv_conf = self.resolv_conf.clone();
         let prof = self.profile.clone();
@@ -1706,12 +1724,14 @@ impl GuestConfig {
                 // The same answers GetWallClockNs, GetMounts and
                 // GetResolvConf give, one exit for all three.
                 let resolv = resolv_conf.lock().unwrap();
-                let mut state = Vec::with_capacity(16 + mounts.len() + resolv.len());
+                let mut state = Vec::with_capacity(17 + mounts.len() + resolv.len());
                 state.extend_from_slice(&wall_clock_ns().to_le_bytes());
                 for part in [mounts.as_bytes(), resolv.as_bytes()] {
                     state.extend_from_slice(&(part.len() as u32).to_le_bytes());
                     state.extend_from_slice(part);
                 }
+                // Flags: bit 0 turns the guest counters on, or off.
+                state.push(u8::from(prof.guest_enabled()));
                 Ok(state)
             },
         )?;
@@ -2308,6 +2328,42 @@ fn fstab_arg(mounts: &[Mount]) -> Result<String> {
     Ok(format!(" vfs.fstab=[{entries}]"))
 }
 
+/// The kernel's command line: its parameters (the mounts, the guest
+/// counters), then the entry point.
+fn kernel_cmdline(mounts: &[Mount], entry: Option<&str>, profile_guest: bool) -> Result<String> {
+    // Unikraft's uklibparam parser requires a `--` separator between
+    // kernel parameters (like vfs.fstab) and application arguments
+    // (like the entry point path).  Without `--`, uklibparam skips
+    // parsing entirely and cmdline parameters are silently ignored.
+    //
+    // Layout: <progname> [kernel params...] -- [entry point]
+    let mut cmdline = "unikraft-hyperlight".to_string();
+
+    cmdline.push_str(&fstab_arg(mounts)?);
+    // The guest counters, off unless asked for: a restored guest learns
+    // the same from GetResumeState.
+    if profile_guest {
+        cmdline.push_str(" hyperlight.profile=1");
+    }
+
+    // Entry point path.  The `--` separator is needed only when there
+    // are kernel params (like vfs.fstab) before it — uklibparam strips
+    // everything up to `--` and adjusts argv so the elfloader sees the
+    // driver path at argv[1].  Without kernel params, skip `--` so
+    // argv[1] is the path directly (uklibparam's scan returns 0 for a
+    // leading `--` and skips adjustment).  Without an entry point, a
+    // parameter of the profile's still needs the `--` to be parsed.
+    match entry {
+        Some(e) if !mounts.is_empty() || profile_guest => {
+            write!(cmdline, " -- {e}").unwrap();
+        }
+        Some(e) => write!(cmdline, " {e}").unwrap(),
+        None if profile_guest => cmdline.push_str(" --"),
+        None => {}
+    }
+    Ok(cmdline)
+}
+
 /// MiB to bytes, saturating: a size that overflows is larger than any
 /// hyperlight accepts, so it is rejected as too big, against the maximum
 /// memory size.
@@ -2324,6 +2380,7 @@ fn assemble_sandbox(
     kernel: &Option<PathBuf>,
     initrd: &Option<PathBuf>,
     entry: &Option<String>,
+    profile_guest: bool,
     scratch_mb: usize,
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
@@ -2371,29 +2428,7 @@ fn assemble_sandbox(
 
     // Build the kernel command line.
     //
-    // Unikraft's uklibparam parser requires a `--` separator between
-    // kernel parameters (like vfs.fstab) and application arguments
-    // (like the entry point path).  Without `--`, uklibparam skips
-    // parsing entirely and cmdline parameters are silently ignored.
-    //
-    // Layout: <progname> [kernel params...] -- [entry point]
-    let mut cmdline = "unikraft-hyperlight".to_string();
-
-    cmdline.push_str(&fstab_arg(&mounts)?);
-
-    // Entry point path.  The `--` separator is needed only when there
-    // are kernel params (like vfs.fstab) before it — uklibparam strips
-    // everything up to `--` and adjusts argv so the elfloader sees the
-    // driver path at argv[1].  Without kernel params, skip `--` so
-    // argv[1] is the path directly (uklibparam's scan returns 0 for a
-    // leading `--` and skips adjustment).
-    if let Some(e) = &entry {
-        if !mounts.is_empty() {
-            write!(cmdline, " -- {e}").unwrap();
-        } else {
-            write!(cmdline, " {e}").unwrap();
-        }
-    }
+    let cmdline = kernel_cmdline(&mounts, entry.as_deref(), profile_guest)?;
 
     let config = GuestConfig::new(
         cmdline,
@@ -2459,6 +2494,7 @@ pub struct SandboxBuilder {
     resolv_conf: Option<String>,
     host_functions: std::collections::BTreeMap<String, RegisteredHostFunction>,
     profile: Option<bool>,
+    profile_guest: Option<bool>,
     output_limit: usize,
     echo_output: bool,
     console_terminal: bool,
@@ -2490,6 +2526,7 @@ impl SandboxBuilder {
             resolv_conf: None,
             host_functions: std::collections::BTreeMap::new(),
             profile: None,
+            profile_guest: None,
             output_limit: usize::MAX,
             echo_output: true,
             console_terminal: false,
@@ -2670,6 +2707,21 @@ impl SandboxBuilder {
     /// Also on with `HLUK_PROFILE=1`; `profile(false)` overrides that.
     pub fn profile(mut self, on: bool) -> Self {
         self.profile = Some(on);
+        self
+    }
+
+    /// Also ask the guest kernel for its counters: per entry, its page
+    /// faults (copy-on-write and demand faults, the pages mapped, their
+    /// time) and system calls (by name, with their time).
+    /// [`Profile::report`] adds them to the table and [`Profile::guest`]
+    /// returns them.  Turns the profile on, unless
+    /// [`profile(false)`](Self::profile) turns it off, which wins; also on
+    /// with `HLUK_PROFILE=guest`.  The kernel counts only when built with
+    /// `CONFIG_HYPERLIGHT_PROFILE` (the embedded one is); while on, each
+    /// system call reads the CPU's counter twice, and each entry makes one
+    /// more host call, to report.
+    pub fn profile_guest(mut self, on: bool) -> Self {
+        self.profile_guest = Some(on);
         self
     }
 
@@ -2876,12 +2928,18 @@ impl SandboxBuilder {
             resolv_conf,
             host_functions,
             profile,
+            profile_guest,
             output_limit,
             echo_output,
             console_terminal,
             guest_log_level,
             on_interrupt_handle,
         } = self;
+        // Guest counters come with a profile; `profile(false)` turns both
+        // off, whatever HLUK_PROFILE says.
+        let (env_profile, env_guest) = profile::from_env();
+        let profile_guest = profile != Some(false) && profile_guest.unwrap_or(env_guest);
+        let profile = profile.unwrap_or(env_profile) || profile_guest;
         // The empty name asks for the list of functions, one per line, so
         // neither it nor a line break can be in a function's name.
         if let Some(name) = host_functions
@@ -2920,9 +2978,8 @@ impl SandboxBuilder {
                     guest_log_level,
                     Console::new(output_limit, echo_output, console_terminal),
                 )?;
-                if let Some(on) = profile {
-                    cfg.profile.set_enabled(on);
-                }
+                cfg.profile.set_enabled(profile);
+                cfg.profile.set_guest(profile_guest);
                 cfg.profile
                     .record("boot: sandbox from snapshot", started.elapsed());
                 cfg.set_env_vars(&env_refs);
@@ -2964,6 +3021,7 @@ impl SandboxBuilder {
                     &kernel,
                     &initrd,
                     &entry,
+                    profile_guest,
                     scratch,
                     mounts,
                     network,
@@ -2981,9 +3039,8 @@ impl SandboxBuilder {
                 if let Some(rc) = &resolv_conf {
                     cfg.set_resolv_conf(rc);
                 }
-                if let Some(on) = profile {
-                    cfg.profile.set_enabled(on);
-                }
+                cfg.profile.set_enabled(profile);
+                cfg.profile.set_guest(profile_guest);
                 let sandbox = match cfg
                     .profile
                     .time("boot: evolve (cold boot)", || usandbox.evolve())
@@ -4500,6 +4557,35 @@ mod tests {
     fn fstab_mount_points_have_no_trailing_slash() {
         let arg = fstab_arg(&[Mount::rw("/tmp/share", "/mnt/host//")]).unwrap();
         assert_eq!(arg, " vfs.fstab=[0:/mnt/host:hostfs:0x0::mkmp]");
+    }
+
+    #[test]
+    fn the_cmdline_asks_for_guest_counters_only_with_the_profile() {
+        let mounts = [Mount::rw("/tmp/share", "/mnt/host")];
+        assert_eq!(
+            kernel_cmdline(&[], Some("/bin/app"), false).unwrap(),
+            "unikraft-hyperlight /bin/app"
+        );
+        assert_eq!(
+            kernel_cmdline(&[], Some("/bin/app"), true).unwrap(),
+            "unikraft-hyperlight hyperlight.profile=1 -- /bin/app"
+        );
+        assert_eq!(
+            kernel_cmdline(&[], None, true).unwrap(),
+            "unikraft-hyperlight hyperlight.profile=1 --"
+        );
+        assert_eq!(
+            kernel_cmdline(&[], None, false).unwrap(),
+            "unikraft-hyperlight"
+        );
+        let with_mounts = kernel_cmdline(&mounts, Some("/bin/app"), true).unwrap();
+        assert!(with_mounts.starts_with("unikraft-hyperlight vfs.fstab=["));
+        assert!(with_mounts.ends_with("] hyperlight.profile=1 -- /bin/app"));
+        assert!(
+            !kernel_cmdline(&mounts, Some("/bin/app"), false)
+                .unwrap()
+                .contains("profile")
+        );
     }
 
     #[test]

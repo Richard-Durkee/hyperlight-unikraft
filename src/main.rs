@@ -181,9 +181,17 @@ struct SnapshotRunArgs {
     input: Option<String>,
 
     /// Print where the time went, host side, when the run ends (also
-    /// HLUK_PROFILE=1).
-    #[arg(long)]
-    profile: bool,
+    /// HLUK_PROFILE=1). `--profile=guest` adds the guest kernel's page
+    /// faults and system calls (also HLUK_PROFILE=guest).
+    #[arg(
+        long,
+        value_name = "WHAT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "host",
+        value_parser = ["host", "guest"]
+    )]
+    profile: Option<String>,
 
     /// Mount a host directory into the guest filesystem.
     /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
@@ -732,8 +740,8 @@ async fn cmd_snapshot_run(args: SnapshotRunArgs) -> CliResult<()> {
     let envs = parse_envs(&args.envs)?;
 
     let mut builder = builder.mounts(mounts);
-    if args.profile {
-        builder = builder.profile(true);
+    if let Some(what) = &args.profile {
+        builder = builder.profile(true).profile_guest(what == "guest");
     }
     if let Some(policy) = policy {
         builder = builder.network(policy);

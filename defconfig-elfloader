@@ -9,6 +9,11 @@ CONFIG_LIBUKVMEM_PAGEFAULT_HANDLER_PRIO=4
 # /dev/maps, for /proc/self/maps: glibc reads it to find the main thread's
 # stack (PowerShell's glibc build fails without it).
 CONFIG_LIBUKVMEM_DEVFS_MAPS=y
+# Guest counters for `hluk run --profile=guest`: page faults and system
+# calls, sent to the host after each VM entry.  Off until the host asks
+# for them, at a load and a branch or two per system call, fault and
+# thread switch.
+CONFIG_HYPERLIGHT_PROFILE=y
 CONFIG_LIBPOSIX_MMAP=y
 # elfloader basics
 CONFIG_APPELFLOADER_CUSTOMAPPNAME=y
