@@ -4,6 +4,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+### Added
+
+- `FsBackend::list_after` (by default `list`): the names of a directory after a given one, which a backend that can skip to it answers without reading what comes before, for each page of a listing.
+
+### Changed
+
+- A guest lists a directory on a mount a page at a time: a host call per page of names (the new `fs_list_page`), where it made one per entry, each listing the whole directory, and failed with `EOVERFLOW` on a directory whose names did not fit in one call (about 675 names of 100 bytes). Listing 4,000 files named `f00000` to `f03999` took 4,002 host calls, and now takes one. The host tells directories from files by its directory entries rather than a stat per entry. Each entry's `d_off` is set, so `telldir` and `seekdir` work on a mount. The embedded kernels do this; `fs_list` stays for a kernel given with `--kernel` that predates it.
+
 ## [v0.22.0]
 
 ### Added

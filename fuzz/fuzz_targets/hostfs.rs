@@ -166,6 +166,7 @@ enum Op {
     Unlink(MountIdx, GuestPath),
     Truncate(MountIdx, GuestPath, u64),
     List(MountIdx, GuestPath),
+    ListPage(MountIdx, GuestPath, String, u64),
     Rename(MountIdx, GuestPath, GuestPath),
     Symlink(MountIdx, GuestPath, GuestPath),
     Readlink(MountIdx, GuestPath),
@@ -514,6 +515,15 @@ fn args(op: &Op) -> (&'static str, Vec<ParameterValue>) {
             vec![idx(*m), p(path), ParameterValue::ULong(*len)],
         ),
         Op::List(m, path) => ("fs_list", vec![idx(*m), p(path)]),
+        Op::ListPage(m, path, after, max) => (
+            "fs_list_page",
+            vec![
+                idx(*m),
+                p(path),
+                ParameterValue::String(after.clone()),
+                ParameterValue::ULong(*max),
+            ],
+        ),
         Op::Rename(m, from, to) => ("fs_rename", vec![idx(*m), p(from), p(to)]),
         Op::Symlink(m, link, target) => ("fs_symlink", vec![idx(*m), p(link), p(target)]),
         Op::Readlink(m, path) => ("fs_readlink", vec![idx(*m), p(path)]),
@@ -618,6 +628,59 @@ fn check_reply(name: &str, args: &[ParameterValue], reply: ReturnValue, secret: 
                         && entry != "..",
                     "{name}: an entry named {entry:?}"
                 );
+                rest = &rest[3 + len..];
+            }
+            assert!(rest.is_empty(), "{name}: bytes after the last entry");
+        }
+        "fs_list_page" => {
+            let reply = bytes(name, reply);
+            let status = reply_status(name, &reply);
+            assert!(reply.len() >= 8, "{name}: a reply without its count");
+            let count = u32::from_le_bytes(reply[4..8].try_into().unwrap());
+            if status != 0 {
+                assert_eq!(
+                    (reply.len(), count),
+                    (8, 0),
+                    "{name}: an error with entries"
+                );
+                return;
+            }
+            let (after, max) = match args {
+                [
+                    _,
+                    _,
+                    ParameterValue::String(after),
+                    ParameterValue::ULong(max),
+                ] => (after.as_str(), *max),
+                _ => unreachable!("{name}: called with {args:?}"),
+            };
+            assert!(
+                reply.len() as u64 <= max,
+                "{name}: {} bytes, past the {max} asked",
+                reply.len()
+            );
+            assert!(reply.len() >= 12, "{name}: a page without its flags");
+            let flags = u32::from_le_bytes(reply[8..12].try_into().unwrap());
+            assert!(flags <= 1, "{name}: flags {flags:#x}");
+            assert!(flags == 0 || count > 0, "{name}: more after no entries");
+            let mut rest = &reply[12..];
+            let mut last = after.to_owned();
+            for _ in 0..count {
+                assert!(rest.len() >= 3, "{name}: an entry cut short");
+                assert!(rest[0] <= 1, "{name}: is_dir {}", rest[0]);
+                let len = usize::from(u16::from_le_bytes([rest[1], rest[2]]));
+                let entry = rest.get(3..3 + len).expect("a name cut short");
+                let entry = std::str::from_utf8(entry).expect("a name that is not UTF-8");
+                assert!(
+                    (1..=NAME_MAX).contains(&len)
+                        && !entry.contains(['/', '\0'])
+                        && entry != "."
+                        && entry != "..",
+                    "{name}: an entry named {entry:?}"
+                );
+                // In order, each after the one before and the cursor
+                assert!(entry > last.as_str(), "{name}: {entry:?} after {last:?}");
+                last = entry.to_owned();
                 rest = &rest[3 + len..];
             }
             assert!(rest.is_empty(), "{name}: bytes after the last entry");

@@ -43,7 +43,7 @@ pub fn reply_status(name: &str, reply: &[u8]) -> i32 {
 }
 
 /// A reply of `-errno` alone, as every failed `Vec<u8>` reply but
-/// `fs_list`'s is.
+/// `fs_list`'s and `fs_list_page`'s are.
 pub fn check_error_reply(name: &str, reply: &[u8], status: i32) {
     assert!(status < 0);
     assert_eq!(

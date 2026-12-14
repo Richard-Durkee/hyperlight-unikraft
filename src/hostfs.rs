@@ -21,7 +21,7 @@
 //! Mounts may be marked read-only. Write operations (`fs_write_bytes`,
 //! `fs_mkdir`, `fs_unlink`, `fs_truncate`, `fs_rename`, `fs_symlink`,
 //! `fs_link`, `fs_chmod`, `fs_set_times`) return `-EROFS` on read-only mounts. Read
-//! operations (`fs_stat`, `fs_read_bytes`, `fs_list`, `fs_readlink`)
+//! operations (`fs_stat`, `fs_read_bytes`, `fs_list`, `fs_list_page`, `fs_readlink`)
 //! work regardless.
 //!
 //! ## Return conventions
@@ -30,9 +30,10 @@
 //! - **`Vec<u8>` returns**: first 4 bytes are `i32` status (0 or `-errno`),
 //!   followed by operation-specific data on success.
 //! - A reply is one host call, so at most [`HOST_CALL_MAX`] bytes: reads
-//!   are chunked ([`CHUNK`]), and a directory listing that would not fit
-//!   fails with `-EOVERFLOW` rather than break the call.  TODO: page
-//!   `fs_list` so a large directory lists in several calls.
+//!   are chunked ([`CHUNK`]), and a directory is listed a page at a time
+//!   (`fs_list_page`).  `fs_list`, which answers with the whole directory
+//!   and fails with `-EOVERFLOW` when it does not fit, is kept for kernels
+//!   from before `fs_list_page`.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -57,7 +58,7 @@ pub(crate) type BatchFunctions = std::collections::BTreeMap<&'static str, Prepar
 
 /// What a filesystem function answers when it could not be run at all: its
 /// status, and for a reply that carries more, nothing after it (`fs_list`
-/// reads an entry count there).
+/// and `fs_list_page` read an entry count there).
 trait Refusal {
     fn refusal(code: i32) -> Vec<u8>;
 }
@@ -120,7 +121,7 @@ macro_rules! register_fs {
                 };
                 let mut reply = vec![0];
                 if bytes.len() >= HOST_CALL_MAX {
-                    // fs_list also requires an entry count on error.
+                    // fs_list and fs_list_page also require an entry count on error.
                     reply.extend_from_slice(&(-errno::EOVERFLOW).to_le_bytes());
                     reply.extend_from_slice(&0u32.to_le_bytes());
                 } else {
@@ -191,6 +192,12 @@ pub(crate) const CHUNK: usize = 64 * 1024;
 
 /// A listing's status and count, before its entries.
 const LIST_HDR: usize = 8;
+
+/// A page's status, count and flags, before its entries.
+const PAGE_HDR: usize = 12;
+
+/// The flag of a page after which the directory has more entries.
+const PAGE_MORE: u32 = 1;
 
 /// An entry's is-directory byte and name length, before its name.
 const LIST_ENTRY_HDR: usize = 3;
@@ -322,12 +329,14 @@ impl DirEntry {
 /// `fstab_entries`).
 ///
 /// The guest has no handles: every read and write names its path and offset, and a
-/// large transfer is many calls of at most 64 KiB. A directory is read by
-/// calling [`list`](Self::list) once per entry, taking the next entry of
+/// large transfer is many calls of at most 64 KiB. A directory is read a
+/// page at a time, each page by a call of [`list_after`](Self::list_after)
+/// for the names after the last one the guest has, which the host sorts and
+/// cuts to what one reply holds. A kernel from before pages calls
+/// [`list`](Self::list) once per entry instead, taking the next entry of
 /// each listing by its position, so a listing must come back in the same
-/// order while the directory is unchanged, and a large directory costs
-/// that many listings. On a read-only mount the writing methods are not
-/// called; the guest is told `EROFS`.
+/// order while the directory is unchanged. On a read-only mount the writing
+/// methods are not called; the guest is told `EROFS`.
 ///
 /// Methods added to this trait will come with defaults.
 pub trait FsBackend: Send + Sync {
@@ -342,6 +351,16 @@ pub trait FsBackend: Send + Sync {
     fn remove<'a>(&'a self, path: &'a str) -> FsFuture<'a, ()>;
     fn truncate<'a>(&'a self, path: &'a str, len: u64) -> FsFuture<'a, ()>;
     fn list<'a>(&'a self, path: &'a str) -> FsFuture<'a, Vec<DirEntry>>;
+    /// The entries of the directory at `path` whose names sort after
+    /// `after` in byte order (all of them for an empty `after`), in any
+    /// order: every one of them, as the host knows a page follows only from
+    /// the names past it.  Entries at or before `after` may be included:
+    /// they are dropped.  [`list`](Self::list) by default; a backend that can skip
+    /// to `after` saves reading what comes before it, for each page of a
+    /// large directory.
+    fn list_after<'a>(&'a self, path: &'a str, _after: &'a str) -> FsFuture<'a, Vec<DirEntry>> {
+        self.list(path)
+    }
     fn rename<'a>(&'a self, from: &'a str, to: &'a str) -> FsFuture<'a, ()>;
     /// Make `link` a symbolic link to `target`.  Refused by default.
     fn symlink<'a>(&'a self, _link: &'a str, _target: &'a str) -> FsFuture<'a, ()> {
@@ -447,7 +466,6 @@ impl DirBackend {
     }
 
     fn list(&self, path: &str) -> io::Result<Vec<DirEntry>> {
-        let path = if path.is_empty() { "." } else { path };
         // TODO: an entry that cannot be read is skipped and a non-UTF-8
         // name is decoded lossily, neither reported to the guest.
         let mut entries = Vec::new();
@@ -455,11 +473,11 @@ impl DirBackend {
         // reply holds, which it refuses with EOVERFLOW, rather than read
         // (and keep, on the host) a directory of any size first.
         let mut size = LIST_HDR;
-        for entry in self.0.read_dir(path)?.flatten() {
+        for entry in self.0.read_dir(beneath(path))?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             size += LIST_ENTRY_HDR + name.len();
             entries.push(DirEntry {
-                is_dir: entry.metadata().map(|m| m.is_dir()).unwrap_or(false),
+                is_dir: Self::entry_is_dir(&entry),
                 name,
             });
             if size > HOST_CALL_MAX {
@@ -467,6 +485,41 @@ impl DirBackend {
             }
         }
         Ok(entries)
+    }
+
+    /// The entries after `after`, for `fs_list_page`: one read of the
+    /// directory, keeping only the page's names and one more
+    /// ([`first_page`]), so a page costs the host the memory (and, where
+    /// directory entries have no type, the stats) of one page, whatever the
+    /// directory's size.  Fewer than the trait asks for, which `fs_list_page`
+    /// alone calls this for, knowing it.
+    fn list_after(&self, path: &str, after: &str) -> io::Result<Vec<DirEntry>> {
+        let entries = self.0.read_dir(beneath(path))?.flatten();
+        let named = entries.map(|e| (e.file_name().to_string_lossy().into_owned(), e));
+        Ok(first_page(named, after)
+            .into_iter()
+            .map(|(name, entry)| DirEntry {
+                is_dir: Self::entry_is_dir(&entry),
+                name,
+            })
+            .collect())
+    }
+
+    /// Whether a directory entry is a directory: from the type the host's
+    /// directory entry gives, which needs no stat, or from a stat of it
+    /// (`lstat`) where the entry has none, as on some network and FUSE
+    /// filesystems.  A symbolic link is not, whatever it leads to: the
+    /// kernel makes no link nodes, so a guest that walks a tree by its
+    /// entries' kinds, as `os.walk` does, would follow a link it listed as a
+    /// directory into another tree.  `fs_list` listed links so before.
+    fn entry_is_dir(entry: &cap_std::fs::DirEntry) -> bool {
+        match entry.file_type() {
+            Ok(kind) if kind == cap_std::fs::FileType::unknown() => {
+                entry.metadata().is_ok_and(|m| m.is_dir())
+            }
+            Ok(kind) => kind.is_dir(),
+            Err(_) => false,
+        }
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
@@ -567,6 +620,9 @@ impl FsBackend for AsyncDirBackend {
     directory_operation!(remove(path) => ());
     directory_operation!(truncate(path), len: u64 => ());
     directory_operation!(list(path) => Vec<DirEntry>);
+    // Only the first page and one more (see `DirBackend::list_after`), which
+    // `fs_list_page`, its only caller, allows for.
+    directory_operation!(list_after(path, after) => Vec<DirEntry>);
     directory_operation!(rename(from, to) => ());
     directory_operation!(symlink(link, target) => ());
     directory_operation!(read_link(path) => String);
@@ -722,6 +778,9 @@ impl Guarded<'_> {
     }
     async fn list(&self, path: &str) -> io::Result<Vec<DirEntry>> {
         self.ask(|b| b.list(path)).await
+    }
+    async fn list_after(&self, path: &str, after: &str) -> io::Result<Vec<DirEntry>> {
+        self.ask(|b| b.list_after(path, after)).await
     }
     async fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         self.ask(|b| b.rename(from, to)).await
@@ -1002,12 +1061,7 @@ pub(crate) fn register(
                     // A name the kernel could not take as one component
                     // (and whose length would not fit its u16) is left
                     // out; a host directory never has one.
-                    if name_bytes.is_empty()
-                        || name_bytes.len() > NAME_MAX
-                        || entry.name.contains(['/', '\0'])
-                        || entry.name == "."
-                        || entry.name == ".."
-                    {
+                    if !listable(&entry.name) {
                         debug!(name = %entry.name.escape_debug(), "hostfs: listing skips a name");
                         continue;
                     }
@@ -1025,6 +1079,61 @@ pub(crate) fn register(
                 }
                 buf[4..8].copy_from_slice(&count.to_le_bytes());
                 Ok(buf)
+            },
+        );
+    }
+
+    // ── fs_list_page ────────────────────────────────────────────
+    //
+    // One page of a directory: the entries whose names sort after `after`
+    // (all for ""), in byte order, as many as fit in `max` bytes, at most
+    // one reply.  The guest asks for the next page after the last name it
+    // got, so the host keeps nothing between pages: read straight through,
+    // an entry that stays in the directory comes once whatever changes
+    // around it, and a restored guest lists on where it was.
+    //
+    // Returns Vec<u8>:
+    //   [0..4]   i32  status (0 or -errno)
+    //   [4..8]   u32  entry_count
+    //   [8..12]  u32  flags: bit 0, the directory has entries after these
+    //   [12..]   entries, as fs_list's
+    //
+    // An error reply is the status and a zero count (8 bytes), as
+    // fs_list's is.
+    {
+        let mounts = mounts.clone();
+        let list_error = |code: i32| {
+            let mut buf = Vec::with_capacity(8);
+            buf.extend((-code).to_le_bytes());
+            buf.extend(0u32.to_le_bytes());
+            buf
+        };
+        register_fs!(
+            target,
+            batch,
+            profile,
+            inbox,
+            mounts,
+            "fs_list_page",
+            move |mount_idx: i32,
+                  path: String,
+                  after: String,
+                  max: u64|
+                  -> hyperlight_host::Result<Vec<u8>> {
+                let entries = match mounts.get(mount_idx) {
+                    Ok(b) => b.list_after(&path, &after).await,
+                    Err(code) => return Ok(list_error(code)),
+                };
+                let mut entries = match entries {
+                    Ok(entries) => entries,
+                    Err(e) => return Ok(list_error(errno::from_io(&e))),
+                };
+                entries.retain(|e| e.name > after && listable(&e.name));
+                entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                // Two host names that decode to one (lossily) list once:
+                // the next page starts after it.
+                entries.dedup_by(|a, b| a.name == b.name);
+                Ok(list_page(&entries, max).unwrap_or_else(|| list_error(errno::EINVAL)))
             },
         );
     }
@@ -1198,6 +1307,87 @@ pub(crate) fn register(
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
+
+/// Whether a listing can hand `name` to the kernel as one path component
+/// (whose length fits its u16).  A host directory never has another; a
+/// backend's is left out.
+fn listable(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= NAME_MAX
+        && !name.contains(['/', '\0'])
+        && name != "."
+        && name != ".."
+}
+
+/// The first of `named` after `after` that the largest page holds, and
+/// the one after them when there is one, so a page past them is known to
+/// follow: the names the page leaves out sort after these, and the next page
+/// asks for them.  Only names a page can carry count, as one left out later
+/// would leave room in it and hide that a page follows; a name twice counts
+/// once.
+fn first_page<T>(
+    named: impl IntoIterator<Item = (String, T)>,
+    after: &str,
+) -> std::collections::BTreeMap<String, T> {
+    let cost = |name: &str| LIST_ENTRY_HDR + name.len();
+    let mut kept = std::collections::BTreeMap::new();
+    let mut size = PAGE_HDR;
+    for (name, item) in named {
+        if name.as_str() <= after || !listable(&name) || kept.contains_key(&name) {
+            continue;
+        }
+        if size > HOST_CALL_MAX && kept.last_key_value().is_some_and(|(last, _)| &name > last) {
+            continue;
+        }
+        size += cost(&name);
+        kept.insert(name, item);
+        // Drop the last name while the rest are more than a page already.
+        while let Some((last, _)) = kept.last_key_value() {
+            if kept.len() == 1 || size - cost(last) <= HOST_CALL_MAX {
+                break;
+            }
+            size -= cost(last);
+            kept.pop_last();
+        }
+    }
+    kept
+}
+
+/// An `fs_list_page` reply of the first of `entries` (sorted, listable)
+/// that fit in `max` bytes, and at most what a reply carries; `None` if
+/// `max` cannot hold the header, or there are entries and not even the
+/// first fits.
+fn list_page(entries: &[DirEntry], max: u64) -> Option<Vec<u8>> {
+    // A reply that waits goes back behind a byte of its own (`register_fs`).
+    let budget = usize::try_from(max)
+        .unwrap_or(usize::MAX)
+        .min(HOST_CALL_MAX - 1);
+    if budget < PAGE_HDR {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(budget.min(4096));
+    buf.extend(0i32.to_le_bytes());
+    buf.extend(0u32.to_le_bytes());
+    buf.extend(0u32.to_le_bytes());
+    debug_assert_eq!(buf.len(), PAGE_HDR);
+    let mut count = 0u32;
+    for entry in entries {
+        let name = entry.name.as_bytes();
+        if buf.len() + LIST_ENTRY_HDR + name.len() > budget {
+            if count == 0 {
+                return None;
+            }
+            buf[8..12].copy_from_slice(&PAGE_MORE.to_le_bytes());
+            break;
+        }
+        buf.push(entry.is_dir as u8);
+        buf.extend((name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name);
+        count += 1;
+    }
+    buf[4..8].copy_from_slice(&count.to_le_bytes());
+    Some(buf)
+}
 
 /// The length of a successful `fs_stat` reply.
 const STAT_LEN: usize = 18 + 3 * 12;
@@ -1383,5 +1573,127 @@ mod tests {
             listed.len(),
             HOST_CALL_MAX.saturating_sub(LIST_HDR) / 103 + 1
         );
+    }
+
+    /// A page holds the first names that fit, exactly to the byte, and says
+    /// when more follow; a page that cannot hold even one name is refused.
+    #[test]
+    fn a_page_holds_what_fits_and_says_whether_more_follow() {
+        let entry = |len: usize, c: char| DirEntry::new(c.to_string().repeat(len), false);
+        let budget = HOST_CALL_MAX - 1;
+        // 675 entries of 100 bytes, then one that fills the page exactly.
+        let mut entries: Vec<_> = (0..675).map(|_| entry(100, 'a')).collect();
+        let rest = budget - PAGE_HDR - 675 * (LIST_ENTRY_HDR + 100);
+        entries.push(entry(rest - LIST_ENTRY_HDR, 'b'));
+        let full = list_page(&entries, u64::MAX).unwrap();
+        assert_eq!(full.len(), budget);
+        assert_eq!(full[4..8], 676u32.to_le_bytes());
+        assert_eq!(full[8..12], 0u32.to_le_bytes(), "nothing after");
+
+        entries.push(entry(1, 'c'));
+        let page = list_page(&entries, u64::MAX).unwrap();
+        assert_eq!(page[..8], full[..8]);
+        assert_eq!(page[8..12], PAGE_MORE.to_le_bytes());
+        assert_eq!(page[12..], full[12..]);
+
+        // The guest's buffer, when smaller, bounds the page.
+        let small = list_page(&entries, 12 + 2 * 103).unwrap();
+        assert_eq!(
+            (small.len(), &small[4..8]),
+            (12 + 2 * 103, &2u32.to_le_bytes()[..])
+        );
+        assert_eq!(list_page(&entries, 12 + 102), None);
+        assert_eq!(list_page(&[], 0), None);
+        assert_eq!(list_page(&[], 12).unwrap().len(), PAGE_HDR);
+    }
+
+    /// A host directory skips to the names after the cursor, and tells a
+    /// directory from its entry; a link to one is not one.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_directory_lists_after_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("d/sub")).unwrap();
+        std::fs::write(dir.path().join("d/file"), "").unwrap();
+        std::os::unix::fs::symlink("sub", dir.path().join("d/link")).unwrap();
+        std::os::unix::fs::symlink("/", dir.path().join("d/out")).unwrap();
+        let backend = DirBackend(Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap());
+        let mut all = backend.list_after("d", "").unwrap();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        let kinds: Vec<_> = all.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("file", false),
+                ("link", false),
+                ("out", false),
+                ("sub", true)
+            ]
+        );
+        let mut after: Vec<_> = backend
+            .list_after("d", "link")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        after.sort();
+        assert_eq!(after, ["out", "sub"]);
+    }
+
+    /// A host directory keeps one page of names and one more for each
+    /// page, not the rest of the directory, and paging through it after the
+    /// last name of each page lists every name once.
+    #[test]
+    fn a_host_directory_pages_through_every_name_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let n: usize = 2000;
+        for i in (0..n).rev() {
+            std::fs::write(dir.path().join(format!("{i:0100}")), "").unwrap();
+        }
+        let backend = DirBackend(Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap());
+        let per_page = (HOST_CALL_MAX - 1 - PAGE_HDR) / 103;
+        let (mut after, mut names, mut pages) = (String::new(), Vec::new(), 0);
+        loop {
+            let mut entries = backend.list_after("", &after).unwrap();
+            assert!(entries.len() <= per_page + 1, "kept {}", entries.len());
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let page = list_page(&entries, u64::MAX).unwrap();
+            pages += 1;
+            let count = u32::from_le_bytes(page[4..8].try_into().unwrap()) as usize;
+            let mut rest = &page[PAGE_HDR..];
+            for _ in 0..count {
+                let len = usize::from(u16::from_le_bytes([rest[1], rest[2]]));
+                names.push(String::from_utf8(rest[3..3 + len].to_vec()).unwrap());
+                rest = &rest[3 + len..];
+            }
+            if page[8..12] == 0u32.to_le_bytes() {
+                break;
+            }
+            after = names.last().unwrap().clone();
+        }
+        let want: Vec<_> = (0..n).map(|i| format!("{i:0100}")).collect();
+        assert_eq!(names, want);
+        assert_eq!(pages, n.div_ceil(per_page));
+    }
+
+    /// Names a page cannot carry take no room in the selection, so a page
+    /// that leaves names out still says more follow.
+    #[test]
+    fn names_a_page_cannot_carry_do_not_hide_the_next_page() {
+        // 676 names of 100 bytes: a page holds 675.  Before them, one of 600
+        // bytes, which would have pushed a dozen out had it counted.
+        let mut named: Vec<(String, ())> = (0..676).map(|i| (format!("b{i:099}"), ())).collect();
+        named.push(("a".repeat(600), ()));
+        named.push(("a/b".into(), ()));
+        let kept = first_page(named, "");
+        assert!(kept.keys().all(|name| listable(name)));
+        let entries: Vec<_> = kept
+            .into_keys()
+            .map(|name| DirEntry::new(name, false))
+            .collect();
+        let page = list_page(&entries, u64::MAX).unwrap();
+        let count = u32::from_le_bytes(page[4..8].try_into().unwrap());
+        let more = u32::from_le_bytes(page[8..12].try_into().unwrap());
+        assert_eq!((count, more), (675, PAGE_MORE));
     }
 }

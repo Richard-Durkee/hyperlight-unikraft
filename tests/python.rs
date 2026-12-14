@@ -840,12 +840,11 @@ async fn python_sys_exit_then_snapshot_restore() {
     assert_eq!(restored.drain_output(), "kept = yes\n");
 }
 
-/// A mounted directory too large to list in one host call fails that one
-/// `listdir` with `EOVERFLOW`, and the sandbox goes on; before, the call
-/// failed inside the hypervisor and poisoned the sandbox.  A listing's
-/// other errors arrive as themselves, not as `EIO`.
+/// A mounted directory too large to list in one host call lists whole,
+/// a page per call; it failed with `EOVERFLOW`.  A listing's other errors
+/// arrive as themselves, not as `EIO`.
 #[tokio::test]
-async fn python_huge_directory_listing_fails_cleanly() {
+async fn python_huge_directory_lists_whole() {
     let rootfs = require_rootfs("python");
     let dir = temp_dir("huge-dir");
     for i in 0..5000 {
@@ -860,10 +859,9 @@ async fn python_huge_directory_listing_fails_cleanly() {
         .run(concat!(
             "import errno, os\n",
             "try:\n",
-            "    os.listdir('/mnt/huge')\n",
-            "    print('listed')\n",
+            "    print('listed', len(set(os.listdir('/mnt/huge'))))\n",
             "except OSError as e:\n",
-            "    print('listdir errno', e.errno == errno.EOVERFLOW)\n",
+            "    print('listdir errno', e.errno)\n",
             "try:\n",
             "    os.listdir('/mnt/huge/nope')\n",
             "except OSError as e:\n",
@@ -872,7 +870,7 @@ async fn python_huge_directory_listing_fails_cleanly() {
         .await
         .unwrap();
     let out = sandbox.drain_output();
-    assert!(out.contains("listdir errno True"), "{out:?}");
+    assert!(out.contains("listed 5000"), "{out:?}");
     assert!(out.contains("missing errno True"), "{out:?}");
     sandbox.run("print('still here')").await.unwrap();
     assert!(sandbox.drain_output().contains("still here"));
