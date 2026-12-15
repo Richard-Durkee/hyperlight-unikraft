@@ -551,8 +551,11 @@ fn check_reply(
             if status < 0 {
                 return check_error_reply(name, &reply, status);
             }
-            let addr_len = check_addr(name, &reply[4..], true);
-            let data = reply.len() - 4 - addr_len;
+            assert!(reply.len() >= 8, "{name}: no count of what is left");
+            let left = i32::from_le_bytes(reply[4..8].try_into().unwrap());
+            assert!(left >= 0, "{name}: {left} bytes left");
+            let addr_len = check_addr(name, &reply[8..], true);
+            let data = reply.len() - 8 - addr_len;
             assert_eq!(
                 status as usize, data,
                 "{name}: a length other than its data's"

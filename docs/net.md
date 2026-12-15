@@ -107,7 +107,7 @@ When `None` (the default) and no listen ports are set, the `net_*` host function
 | `net_disconnect` | `(fd) → 0` | Dissolve a datagram socket's association (`connect` with `AF_UNSPEC`) |
 | `net_send` | `(fd, data) → bytes_sent` | Send data |
 | `net_sendto` | `(fd, data, family, addr, port) → bytes_sent` | Send to a specific address |
-| `net_recvfrom` | `(fd, len) → [bytes, addr, data]` | Receive data |
+| `net_recvfrom` | `(fd, len) → [bytes, left, addr, data]` | Receive data; `left`: the bytes the socket still held after the read |
 | `net_shutdown` | `(fd, how) → 0` | Shut down part of a connection |
 | `net_close` | `(fd) → 0` | Close a socket |
 | `net_getpeername` | `(fd) → addr` | Get peer address |
@@ -121,7 +121,7 @@ All functions return negative `-errno` values on error.
 ## Limits
 
 - **Max sockets:** 1024 open sockets per sandbox (host-enforced).
-- **Transfer size:** 266,224 bytes per `write` / `sendmsg` call, the most one host call carries, and 266,196 per `recvfrom` (its reply also carries the source address); a longer write returns a short count and the caller's loop continues. The guest takes the figure from the virtqueue pool sizes the host chose.
+- **Transfer size:** 266,224 bytes per `write` / `sendmsg` call, the most one host call carries, and 266,192 per `recvfrom` (its reply also carries what the socket still holds and the source address), though a guest asks for more than 64 KiB only when the last reply said that more than that is left, and then for that much; a longer write returns a short count and the caller's loop continues. The guest takes the figure from the virtqueue pool sizes the host chose.
 - **Protocols:** `AF_INET`/`AF_INET6` with `SOCK_STREAM`/`SOCK_DGRAM` reach the host. No raw sockets. `AF_UNIX` exists only inside the guest (`socketpair`, which asyncio's event loop needs), served by the kernel itself.
 
 ## Network policy

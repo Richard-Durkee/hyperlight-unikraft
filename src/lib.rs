@@ -1839,13 +1839,13 @@ impl GuestConfig {
         target.register_host_function(
             "AsyncHostCallInit",
             move |version: u64| -> hyperlight_host::Result<u64> {
-                if version != async_calls::VERSION {
+                if version != async_calls::ABI_VERSION {
                     return Err(HyperlightError::Error(
                         "incompatible async host-call ABI".into(),
                     ));
                 }
                 inbox.lock().unwrap().negotiated = true;
-                Ok(async_calls::VERSION)
+                Ok(async_calls::ABI_VERSION)
             },
         )?;
         let filesystem = hostfs::register(target, &self.mounts, &self.profile, &self.async_inbox)?;

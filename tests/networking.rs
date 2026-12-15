@@ -1062,3 +1062,141 @@ async fn redirected_listener_serves_from_every_restore() {
     serve(&mut sandbox, port).await;
     drop(taken);
 }
+
+/// recvfrom() and recvmsg() on a connected TCP socket return the data alone
+/// and no address, as on Linux: before, the empty address record the host
+/// sends for a stream came back as seven zero bytes in front of the data.
+#[tokio::test]
+async fn net_recvfrom_on_a_stream_returns_only_the_data() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let rootfs = require_rootfs("python");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.write_all(b"hello").unwrap();
+        // The second write waits for the guest's first read, so the two
+        // reads cannot see both at once.
+        conn.read_exact(&mut [0u8; 1]).unwrap();
+        conn.write_all(b"world").unwrap();
+    });
+    let mut sandbox = SandboxBuilder::from_initrd(rootfs)
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowAll)
+        .boot()
+        .unwrap();
+    let code = format!(
+        "import socket\n\
+         s = socket.create_connection(('127.0.0.1', {port}), timeout=10)\n\
+         data, addr = s.recvfrom(100)\n\
+         print('recvfrom', data, addr)\n\
+         s.sendall(b'x')\n\
+         data, _, _, addr = s.recvmsg(100)\n\
+         print('recvmsg', data, addr)\n"
+    );
+    sandbox.run(code.as_str()).await.unwrap();
+    server.join().unwrap();
+    let output = sandbox.drain_output();
+    assert!(
+        output.contains("recvfrom b'hello' None") && output.contains("recvmsg b'world' None"),
+        "{output:?}"
+    );
+}
+
+/// A guest asks for less than a host call carries until the host says more
+/// waits, but never less than a datagram: what a shorter read leaves of it
+/// is lost.
+#[tokio::test]
+async fn net_recv_takes_a_large_datagram_whole() {
+    let rootfs = require_rootfs("python");
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    // macOS sends at most 9,216 bytes with the default buffer.
+    rustix::net::sockopt::set_socket_send_buffer_size(&peer, 1 << 18).unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        // One at a time: two need not fit the guest socket's buffer.
+        for byte in *b"ab" {
+            let (_, guest) = peer.recv_from(&mut [0u8; 1]).unwrap();
+            peer.send_to(&[byte; 60_000], guest).unwrap();
+        }
+    });
+    let mut sandbox = SandboxBuilder::from_initrd(rootfs)
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowAll)
+        .boot()
+        .unwrap();
+    let code = format!(
+        "import socket\n\
+         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+         s.settimeout(10)\n\
+         for want in (b'a', b'b'):\n\
+         \x20   s.sendto(b'x', ('127.0.0.1', {port}))\n\
+         \x20   data, addr = s.recvfrom(65535)\n\
+         \x20   print('datagram', data == want * 60000, len(data), addr[1] == {port})\n"
+    );
+    sandbox.run(code.as_str()).await.unwrap();
+    server.join().unwrap();
+    let output = sandbox.drain_output();
+    assert_eq!(
+        output.matches("datagram True 60000 True").count(),
+        2,
+        "{output:?}"
+    );
+}
+
+/// An edge-triggered epoll reader that reads once per event, as Tokio does
+/// after a short read, still gets an event while data remains: a stream
+/// larger than one host call is read to the end without waiting for more
+/// data to arrive.
+#[tokio::test]
+async fn net_edge_triggered_epoll_reports_data_left_after_a_read() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    const TOTAL: usize = 600_000;
+    let rootfs = require_rootfs("python");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.write_all(&vec![b'x'; TOTAL]).unwrap();
+        // Hold the connection open until the guest closes it: no end of
+        // file to wake the reader.
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        let _ = conn.read(&mut [0u8; 1]);
+    });
+    let mut sandbox = SandboxBuilder::from_initrd(rootfs)
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowAll)
+        .boot()
+        .unwrap();
+    let code = format!(
+        "import select, socket, time\n\
+         s = socket.create_connection(('127.0.0.1', {port}))\n\
+         s.setblocking(False)\n\
+         ep = select.epoll()\n\
+         ep.register(s.fileno(), select.EPOLLIN | select.EPOLLET)\n\
+         buf, n = bytearray(400_000), 0\n\
+         while n < {TOTAL}:\n\
+         \x20   if not ep.poll(3):\n\
+         \x20       break\n\
+         \x20   try:\n\
+         \x20       n += s.recv_into(buf)\n\
+         \x20   except BlockingIOError:\n\
+         \x20       pass\n\
+         print('epoll read', n)\n\
+         s.close()\n"
+    );
+    sandbox.run(code.as_str()).await.unwrap();
+    let output = sandbox.drain_output();
+    server.join().unwrap();
+    assert!(
+        output.contains(&format!("epoll read {TOTAL}")),
+        "{output:?}"
+    );
+}

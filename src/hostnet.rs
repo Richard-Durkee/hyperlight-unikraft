@@ -193,9 +193,10 @@ impl Drop for NetworkWait {
 }
 
 /// What `net_recvfrom`'s reply carries besides the data: its length (4
-/// bytes) and the packed source address (at most 7 + 16).  The kernel
-/// keeps the same room (`HOSTSOCK_RECV_HDR` in lib/hostsock).
-const RECVFROM_HDR: usize = 4 + 7 + 16;
+/// bytes), what the socket still held right after the read (4 bytes, see
+/// [`recv_reply`]) and the packed source address (at most 7 + 16).  The
+/// kernel keeps the same room (`HOSTSOCK_RECV_HDR` in lib/hostsock).
+const RECVFROM_HDR: usize = 4 + 4 + 7 + 16;
 
 /// Linux ABI constants the guest speaks.
 mod abi {
@@ -1450,7 +1451,7 @@ impl Net {
 
     /// Receive up to `len` bytes plus the source address when the
     /// socket has one (datagrams).  `len` is capped at what one host
-    /// call can carry back besides the reply's length and address
+    /// call can carry back besides the rest of its reply
     /// ([`RECVFROM_HDR`]); the guest asks for at most that anyway.
     fn recvfrom(&self, fd: i32, len: usize) -> Res<(Vec<u8>, Option<SocketAddr>)> {
         let mut buf = vec![0u8; len.min(HOST_CALL_MAX - RECVFROM_HDR)];
@@ -1518,6 +1519,22 @@ impl Net {
         {
             policy.learn_from_dns_answer(from, data);
         }
+    }
+
+    /// How many bytes `fd` holds to read right now (for datagrams, as the
+    /// host's system counts them).  Asks `FIONREAD`, not `poll`, which costs
+    /// tens of microseconds on macOS, and not a peek, which would take a
+    /// pending socket error.  So an end of file or an error is not seen
+    /// here; the guest's readiness probe finds those.  0 for a socket the
+    /// guest no longer has.
+    fn bytes_waiting(&self, fd: i32) -> u32 {
+        let tbl = self.table();
+        let waiting = tbl
+            .get(fd)
+            .ok()
+            .and_then(|fd| rustix::io::ioctl_fionread(fd).ok());
+        // Capped far above what any read asks for.
+        waiting.map_or(0, |n| n.min(i32::MAX as u64) as u32)
     }
 
     fn shutdown(&self, fd: i32, how: i32) -> Res<()> {
@@ -2098,13 +2115,12 @@ impl SocketRequest {
                 created = result.as_ref().ok().map(|(fd, _)| *fd);
                 accept_result(result)
             }
-            Self::RecvFrom(fd, len) => recv_result(
-                net.recvfrom(
-                    fd,
-                    usize::try_from(len)
-                        .unwrap_or(0)
-                        .min(HOST_CALL_MAX - RECVFROM_HDR - 1),
-                ),
+            Self::RecvFrom(fd, len) => recv_reply(
+                net,
+                fd,
+                usize::try_from(len)
+                    .unwrap_or(0)
+                    .min(HOST_CALL_MAX - RECVFROM_HDR - 1),
             ),
             Self::Shutdown(fd, how) => ret(net.shutdown(fd, how), |()| 0).to_le_bytes().to_vec(),
             Self::Disconnect(fd) => ret(net.disconnect(fd), |()| 0).to_le_bytes().to_vec(),
@@ -2144,10 +2160,27 @@ fn accept_result(result: Res<(i32, Option<SocketAddr>)>) -> Vec<u8> {
     }))
 }
 
-fn recv_result(result: Res<(Vec<u8>, Option<SocketAddr>)>) -> Vec<u8> {
+/// `net_recvfrom`: read, then say how much the socket still holds.  While
+/// it holds any, the kernel keeps the socket's published POLLIN, so the
+/// guest's next read goes straight to the host instead of first waiting for
+/// a readiness probe: one VM entry less per read of a stream that holds more
+/// than one read.  And it sizes that read by it.  Only a read that returned
+/// data asks; an empty one is an end of file or a zero-length datagram,
+/// after which the kernel asks the readiness worker as before.
+fn recv_reply(net: &Net, fd: i32, len: usize) -> Vec<u8> {
+    let result = net.recvfrom(fd, len);
+    let left = match &result {
+        Ok((data, _)) if !data.is_empty() => net.bytes_waiting(fd),
+        _ => 0,
+    };
+    recv_result(result, left)
+}
+
+fn recv_result(result: Res<(Vec<u8>, Option<SocketAddr>)>, left: u32) -> Vec<u8> {
     ret_vec(result.map(|(data, from)| {
-        let mut buf = Vec::with_capacity(32 + data.len());
+        let mut buf = Vec::with_capacity(RECVFROM_HDR + data.len());
         buf.extend((data.len() as i32).to_le_bytes());
+        buf.extend(left.to_le_bytes());
         match from {
             Some(sa) => pack_addr(&mut buf, &sa),
             None => pack_no_addr(&mut buf),
@@ -2448,7 +2481,7 @@ pub(crate) fn register(
         },
     )?;
 
-    // net_recvfrom(fd, len) -> [i32 len | packed src addr | data]
+    // net_recvfrom(fd, len) -> [i32 len | u32 left | packed src addr | data]
     let n = net.clone();
     let prof = profile.clone();
     target.register_host_function(
@@ -2456,7 +2489,7 @@ pub(crate) fn register(
         move |fd: i32, len: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_recvfrom");
             let len = usize::try_from(len).unwrap_or(0);
-            Ok(recv_result(n.recvfrom(fd, len)))
+            Ok(recv_reply(&n, fd, len))
         },
     )?;
 
@@ -2892,6 +2925,46 @@ mod tests {
             }),
             Err(errno::EPIPE)
         );
+    }
+
+    /// `net_recvfrom` says how many bytes the socket still holds after the
+    /// read: none once the read drained it, at an end of file or for a read
+    /// that would block.
+    #[test]
+    fn recv_reply_says_how_much_is_left() {
+        let net = open_net();
+        let srv = tcp(&net);
+        net.bind(srv, loopback(0)).unwrap();
+        net.listen(srv, 1).unwrap();
+        let cli = net.socket(AF_INET, SOCK_STREAM, 6).unwrap();
+        connect_blocking(&net, cli, net.local_addr(srv).unwrap()).unwrap();
+        wait(&net, srv, POLLIN);
+        let (conn, _) = net.accept(srv).unwrap();
+        // [i32 len | u32 left | no address (7 bytes) | data]
+        let reply = |len| {
+            let r = recv_reply(&net, conn, len);
+            (
+                i32::from_le_bytes(r[..4].try_into().unwrap()),
+                r.get(4..8)
+                    .map(|left| u32::from_le_bytes(left.try_into().unwrap())),
+            )
+        };
+
+        assert_eq!(net.send(cli, b"0123456789"), Ok(10));
+        wait(&net, conn, POLLIN);
+        assert_eq!(reply(4), (4, Some(6)));
+        assert_eq!(reply(6), (6, Some(0)));
+        assert_eq!(reply(6), (-errno::EAGAIN, None));
+
+        assert_eq!(net.send(cli, b"end"), Ok(3));
+        net.shutdown(cli, 1).unwrap();
+        wait(&net, conn, POLLIN);
+        // The FIN is a segment of its own: give it time to arrive.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // An end of file behind the data is not more data.
+        assert_eq!(reply(3), (3, Some(0)));
+        wait(&net, conn, POLLIN);
+        assert_eq!(reply(3), (0, Some(0)));
     }
 
     #[tokio::test]

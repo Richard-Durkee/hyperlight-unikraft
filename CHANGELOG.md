@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `AppSandbox::restore` puts back the network policy the sandbox was booted with and forgets the DNS answers recorded since, as a guest booted from the snapshot would have none (#368). A guest that kept an address in memory from before the snapshot must ask DNS for it again under an allow list or a filter.
 - One host call carries 266,224 bytes, up from 69,616: the guest-to-host pool holds a 256 KiB payload. A socket `send` or `recv` with a buffer that large moves about that much per host call, so a bulk receive takes about a quarter of the VM exits; console writes, a host function's arguments and result, a guest function's result and the environment may be that large too. Files still move in 64 KiB chunks. The pool takes 384 KiB more per sandbox, and the kernel buffers sized from it grow too: about 2 MiB more in all. Snapshots saved by an earlier release are refused (`SNAPSHOT_CONTRACT` 16); save them again.
+- A guest read from a socket the host still holds data for leaves the socket readable, so a bulk receive no longer has the host poll the socket between reads: half the VM exits again. The next read asks for more than 64 KiB only when the host says that more than that is left, and then for that much, so a small message does not pay for a large reply buffer. `net_recvfrom`'s reply carries the bytes left after the length, and the `AsyncHostCallInit` version goes to 2: a native Unikraft kernel (`--kernel`, `SandboxBuilder::from_kernel`) built from an earlier tree is refused at boot, as is one built from this kernel tree on an earlier hluk; one without `CONFIG_LIBDEVFS` skips that check and misreads every receive. Build the kernel from the tree the release pins.
+
+### Fixed
+
+- `recvfrom()` and `recvmsg()` on a guest TCP socket returned seven zero bytes in front of the data, the empty address record the host sends for a stream. They now return the data alone and no address, as on Linux.
 
 ## [v0.22.1]
 

@@ -1,4 +1,4 @@
-# Async host calls, version 1
+# Async host calls, version 2
 
 Sync and async user host functions share the same submission and completion
 path without changing the driver ioctl or the registration APIs.
@@ -12,8 +12,8 @@ synchronous: an executor timeout cannot interrupt a CPU-bound guest entry.
 ## Initialization and submission
 
 At boot and on resume a devfs-enabled kernel calls
-`AsyncHostCallInit(u64 version) -> u64` with version 1. The host validates the
-version before recording initialization and answers 1. A missing function or
+`AsyncHostCallInit(u64 version) -> u64` with version 2. The host validates the
+version before recording initialization and answers 2. A missing function or
 wrong version fails boot/resume; there is no older-host fallback.
 Initialization requires the complete current ABI: batching for user calls,
 filesystem, sockets and console, plus interruption of pending calls on restore.
@@ -436,10 +436,12 @@ close future was never polled. Restore cannot resurrect that guest socket.
 A single kernel worker snapshots socket IDs, batches zero-timeout `net_poll`
 probes, and publishes results only if no guest mutation invalidated the scan.
 It never retains socket pointers across a wait. Operations invalidate cached
-readiness and wake the worker; mutations interrupt an outstanding readiness
-wait so new interests are scanned. A generation check closes the zero-result/
-park race. Host cancellation releases wait ownership immediately; dropping the
-old aborted future later cannot release its replacement's ownership.
+readiness and wake the worker; a receive whose reply says the socket still
+holds more leaves it readable instead. Mutations interrupt an outstanding
+readiness wait so new interests are scanned. A generation check closes the
+zero-result/park race. Host cancellation releases wait ownership immediately;
+dropping the old aborted future later cannot release its replacement's
+ownership.
 
 Datagram sends attempt the nonblocking host operation without requiring cached
 writability first. An unpublished worker scan must not synthesize `EAGAIN`

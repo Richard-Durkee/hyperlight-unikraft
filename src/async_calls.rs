@@ -11,7 +11,12 @@ use futures::stream::{FuturesUnordered, Stream};
 
 use crate::{CALL_PAYLOAD_MAX, H2G_BUFFER_SIZE, HOST_CALL_MAX, encode_host_reply};
 
-pub(crate) const VERSION: u64 = 1;
+/// The async host-call ABI, which the kernel asks for at boot and on
+/// resume. 2: a `net_recvfrom` reply carries the bytes its socket still
+/// holds, which an older kernel would take for data.
+pub(crate) const ABI_VERSION: u64 = 2;
+/// The layout of a completion batch.
+const BATCH_VERSION: u32 = 1;
 
 pub(crate) fn pending_reply(id: u64) -> Vec<u8> {
     let mut reply = vec![2];
@@ -72,7 +77,7 @@ impl Inbox {
         cancelled: &[u64],
     ) -> Result<(), String> {
         if !self.negotiated {
-            return Err("the kernel does not support async host calls version 1".into());
+            return Err("the kernel does not support async host calls version 2".into());
         }
         let released = cancelled
             .iter()
@@ -254,8 +259,7 @@ impl PendingCalls {
             self.running.push(operation);
         }
         self.batch.clear();
-        self.batch
-            .extend_from_slice(&(VERSION as u32).to_le_bytes());
+        self.batch.extend_from_slice(&BATCH_VERSION.to_le_bytes());
         self.batch.extend_from_slice(&0u32.to_le_bytes());
         // Only consume another completion when even a maximum-size reply fits.
         while self.batch_ids.len() < MAX_BATCH_COUNT

@@ -137,7 +137,7 @@ readiness completions for sockets that were just closed.
 
 VM entries are still synchronous. An executor timeout does not interrupt a guest
 that never yields; use `interrupt_handle` from another thread for that case.
-Async registration requires a kernel implementing version 1 and the interruption
+Async registration requires a kernel implementing version 2 and the interruption
 capability of the
 [async host-call protocol](async-host-calls.md); incompatible kernels fail at boot.
 Rebuild Python-based rootfs images as well: the updated driver releases the GIL

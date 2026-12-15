@@ -230,7 +230,7 @@ mod tests {
         config.register(&mut calls).unwrap();
         assert!(
             calls
-                .call("AsyncHostCallInit", vec![ParameterValue::ULong(0)])
+                .call("AsyncHostCallInit", vec![ParameterValue::ULong(1)])
                 .is_err()
         );
         assert!(
@@ -242,7 +242,7 @@ mod tests {
                 .is_err()
         );
         calls
-            .call("AsyncHostCallInit", vec![ParameterValue::ULong(1)])
+            .call("AsyncHostCallInit", vec![ParameterValue::ULong(2)])
             .unwrap();
         assert!(config.async_inbox.lock().unwrap().check_capacity(1).is_ok());
     }
