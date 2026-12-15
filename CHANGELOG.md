@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `AppSandbox::restore` puts back the network policy the sandbox was booted with and forgets the DNS answers recorded since, as a guest booted from the snapshot would have none (#368). A guest that kept an address in memory from before the snapshot must ask DNS for it again under an allow list or a filter.
 
+### Fixed
+
+- A guest's host sockets close as soon as its sandbox is poisoned: a guest killed through the interrupt handle or crashed, a failed halt report, a dropped or failed `step`, a failed restore, or a snapshot failure that poisons the sandbox. Its listeners kept their ports, and accepted connections into a backlog nobody read, until the next successful restore or the sandbox was dropped. The network policy is kept until the restore, as before.
+
 ## [v0.22.1]
 
 ### Added

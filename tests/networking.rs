@@ -972,3 +972,95 @@ async fn redirected_listener_serves_from_every_restore() {
     serve(&mut sandbox, port).await;
     drop(taken);
 }
+
+/// Whether a host socket other than the guest's holds `port` on loopback.
+fn loopback_port_held(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+}
+
+/// A free loopback port, and a sandbox whose guest listens on it, with a
+/// snapshot of the guest listening.
+async fn listening_guest() -> (
+    AppSandbox,
+    std::sync::Arc<hyperlight_unikraft::Snapshot>,
+    u16,
+) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .listen_ports(ListenPorts::from_ports([port]))
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    sandbox
+        .run(format!(
+            "import socket\n\
+             s = socket.socket()\n\
+             s.bind(('127.0.0.1', {port}))\n\
+             s.listen(4)\n"
+        ))
+        .await
+        .unwrap();
+    assert!(sandbox.listen_addr(port).is_some());
+    assert!(loopback_port_held(port), "the guest listens on {port}");
+    let snapshot = sandbox.snapshot().unwrap();
+    (sandbox, snapshot, port)
+}
+
+/// A step given up while the guest waits poisons the sandbox, and closes
+/// the guest's listeners with it; a restore recovers both.
+#[tokio::test]
+async fn cancelled_step_releases_the_guests_listeners() {
+    let (mut sandbox, snapshot, port) = listening_guest().await;
+    sandbox.submit("s.accept()").unwrap();
+    let mut cancelled = false;
+    for _ in 0..20 {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), sandbox.step()).await {
+            Err(_) => {
+                cancelled = true;
+                break;
+            }
+            Ok(Ok(hyperlight_unikraft::Yield::Blocked { .. })) => {}
+            Ok(other) => panic!("unexpected step result: {other:?}"),
+        }
+    }
+    assert!(cancelled, "the step never waited");
+    assert!(
+        sandbox.run("print(1)").await.is_err(),
+        "the sandbox is poisoned"
+    );
+    assert!(sandbox.listen_addr(port).is_none());
+    assert!(!loopback_port_held(port), "port {port} still held");
+    sandbox.restore(snapshot).unwrap();
+    assert!(
+        loopback_port_held(port),
+        "the restored guest listens on {port}"
+    );
+    sandbox.run("print('back')").await.unwrap();
+}
+
+/// A guest killed through the interrupt handle closes its listeners.
+#[tokio::test]
+async fn killed_guest_releases_its_listeners() {
+    let (mut sandbox, _snapshot, port) = listening_guest().await;
+    let handle = sandbox.interrupt_handle();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let killer = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Acquire) && !handle.kill() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    };
+    let result = sandbox.run("while True:\n    pass\n").await;
+    done.store(true, std::sync::atomic::Ordering::Release);
+    killer.join().unwrap();
+    assert!(result.is_err(), "the call was not killed");
+    assert!(sandbox.listen_addr(port).is_none());
+    assert!(!loopback_port_held(port), "port {port} still held");
+}

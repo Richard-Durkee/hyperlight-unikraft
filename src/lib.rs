@@ -1939,6 +1939,15 @@ impl GuestConfig {
         self.guest.lock().unwrap().next_wakeup_at
     }
 
+    /// Close the guest's host sockets once it can no longer run, so its
+    /// listeners free their ports now rather than at the next restore or
+    /// when the sandbox drops.
+    fn close_sockets(&self) {
+        if let Some(net) = &self.net {
+            net.close_sockets();
+        }
+    }
+
     /// One VM entry: call `name`, then read what the guest said during it.
     /// The guest runs its scheduler until every thread is blocked and
     /// halts; see [`absorb`](Self::absorb) for how the events reduce.
@@ -1961,6 +1970,7 @@ impl GuestConfig {
                 // large for H2G, say) leaves it going, and the character too.
                 if sandbox.status().is_poisoned() {
                     self.console.finish();
+                    self.close_sockets();
                 }
                 return Err(e.into());
             }
@@ -1972,6 +1982,7 @@ impl GuestConfig {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             self.async_inbox.lock().unwrap().clear();
             self.console.finish();
+            self.close_sockets();
             return Err(Error::Wait(std::io::Error::other(error.to_string())));
         }
         let yielded = self.absorb()?;
@@ -3209,6 +3220,7 @@ impl Drop for AsyncDriveDropGuard<'_> {
             self.sandbox.async_poisoned = true;
             self.sandbox.async_calls.clear();
             self.sandbox.config.console.finish();
+            self.sandbox.config.close_sockets();
             tracing::warn!("unfinished async drive dropped; sandbox poisoned (restore to recover)");
         }
     }
@@ -3628,9 +3640,20 @@ impl AppSandbox {
     /// This does not undo external effects or make arbitrary retries safe.
     pub fn snapshot(&mut self) -> Result<Arc<Snapshot>> {
         self.check_snapshot()?;
-        let snapshot = self.sandbox.snapshot()?;
+        let snapshot = self
+            .sandbox
+            .snapshot()
+            .inspect_err(|_| self.close_sockets_if_poisoned())?;
         self.mark_clean()?;
         record_scratch_mb(snapshot, self.config.scratch_size.map(|size| size / MIB))
+    }
+
+    /// A failed capture can leave the sandbox poisoned or unrecoverable;
+    /// then its guest's sockets close, as on any other poisoning.
+    fn close_sockets_if_poisoned(&self) {
+        if !self.sandbox.status().is_ready() {
+            self.config.close_sockets();
+        }
     }
 
     fn check_snapshot(&self) -> Result<()> {
@@ -3681,7 +3704,10 @@ impl AppSandbox {
     pub fn snapshot_with_scratch_mb(&mut self, mb: usize) -> Result<Arc<Snapshot>> {
         self.check_snapshot()?;
         let options = SnapshotOptions::default().scratch_size(mb_to_bytes(mb));
-        let snapshot = self.sandbox.snapshot_with_options(&options)?;
+        let snapshot = self
+            .sandbox
+            .snapshot_with_options(&options)
+            .inspect_err(|_| self.close_sockets_if_poisoned())?;
         // The sandbox continues from the capture, on its scratch size.
         self.config.scratch_size = Some(mb_to_bytes(mb));
         self.mark_clean()?;
@@ -3726,9 +3752,16 @@ impl AppSandbox {
         let recorded = snapshot_scratch_mb(&snapshot);
         self.async_poisoned = true;
         let sandbox = &mut self.sandbox;
-        self.config
+        if let Err(error) = self
+            .config
             .profile
-            .time("restore: hyperlight", || sandbox.restore(snapshot))?;
+            .time("restore: hyperlight", || sandbox.restore(snapshot))
+        {
+            // The guest state the sockets belonged to is gone or unusable
+            // either way: until a restore succeeds, nothing runs.
+            self.config.close_sockets();
+            return Err(error.into());
+        }
         // The sandbox takes the snapshot's scratch size, which can differ
         // from its own: known where the snapshot recorded it, unknown
         // where it did not.
@@ -3746,8 +3779,13 @@ impl AppSandbox {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.config.async_inbox.lock().unwrap().negotiated = false;
         self.config.forget();
-        self.resume()?;
-        self.check_async_support()?;
+        // A restored guest that fails its resume entry, or cannot take
+        // the calls this sandbox serves, stays poisoned: the listeners its
+        // resume entry bound again close with it.
+        if let Err(error) = self.resume().and_then(|()| self.check_async_support()) {
+            self.config.close_sockets();
+            return Err(error);
+        }
         self.async_poisoned = false;
         Ok(())
     }

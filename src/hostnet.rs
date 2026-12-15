@@ -1638,12 +1638,22 @@ impl Net {
     /// so no run is allowed what an earlier one was told: the restored
     /// guest starts as one booted from the snapshot elsewhere would.
     pub(crate) fn reset(&self) {
-        let mut tbl = self.table();
-        tbl.sockets.clear();
-        drop(tbl);
+        self.close_sockets();
         if let (Some(boot), Some(current)) = (&self.boot_policy, &self.policy) {
             *current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(boot.detached());
         }
+        self.waiter.wake();
+    }
+
+    /// Drop every host socket and wake a pending wait, leaving the policy
+    /// as it is.  Used whenever the sandbox is poisoned (the guest was
+    /// killed or crashed, its halt report failed, a step was cancelled or
+    /// failed, or a restore or snapshot left it unusable), so the guest's
+    /// listeners stop holding their ports before the sandbox is restored
+    /// or dropped.
+    pub(crate) fn close_sockets(&self) {
+        let sockets = std::mem::take(&mut self.table().sockets);
+        drop(sockets);
         self.waiter.wake();
     }
 
