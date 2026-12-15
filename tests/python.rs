@@ -81,17 +81,17 @@ async fn python_long_line_is_printed_whole() {
         .boot()
         .unwrap();
     sandbox
-        .run("import sys; sys.stdout.write('x' + 'é' * 100000 + 'end\\n'); sys.stdout.flush()")
+        .run("import sys; sys.stdout.write('x' + 'é' * 300000 + 'end\\n'); sys.stdout.flush()")
         .await
         .unwrap();
-    // The leading 'x' puts the 69,616-byte marks inside an 'é', so the
+    // The leading 'x' puts the 266,160-byte marks inside an 'é', so the
     // kernel has to back the cuts off to where a character starts.
     let output = sandbox.drain_output();
     let line = output
         .lines()
         .find(|l| l.ends_with("end"))
         .unwrap_or_default();
-    assert_eq!(line, format!("x{}end", "é".repeat(100000)));
+    assert_eq!(line, format!("x{}end", "é".repeat(300000)));
 }
 
 /// Output that is not UTF-8, or that ends a write inside a character,
@@ -848,7 +848,8 @@ async fn python_sys_exit_then_snapshot_restore() {
 async fn python_huge_directory_listing_fails_cleanly() {
     let rootfs = require_rootfs("python");
     let dir = temp_dir("huge-dir");
-    for i in 0..5000 {
+    // About 17 bytes a listed entry: past what one 266,224-byte reply holds.
+    for i in 0..25000 {
         std::fs::write(dir.path().join(format!("file_{i}.txt")), b"").unwrap();
     }
     let mut sandbox = SandboxBuilder::from_initrd(rootfs)
@@ -1163,10 +1164,10 @@ async fn python_large_write_arrives_whole() {
         .boot()
         .unwrap();
     sandbox
-        .run("import sys\nsys.stdout.write('x' * 100000)\nsys.stdout.flush()")
+        .run("import sys\nsys.stdout.write('x' * 400000)\nsys.stdout.flush()")
         .await
         .unwrap();
-    assert_eq!(sandbox.drain_output(), "x".repeat(100_000));
+    assert_eq!(sandbox.drain_output(), "x".repeat(400_000));
 
     // Three bytes a character: 4096 falls inside one.
     sandbox

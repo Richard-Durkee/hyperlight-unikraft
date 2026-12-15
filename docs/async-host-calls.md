@@ -243,7 +243,7 @@ repeat count times:
 
 All integers are little-endian; no padding. The batch fits the host-to-guest
 transport after reserving one receive buffer for control traffic and 4 KiB
-for framing. With the current geometry, up to 14 maximum-size replies or 64
+for framing. With the current geometry, up to 3 maximum-size replies or 64
 small replies fit in an entry. Before polling another completion, the host
 reserves room for a maximum-size reply. This leaves unconsumed work in
 `FuturesUnordered`, with no separate overflow slot, allocation or queue.
@@ -316,7 +316,7 @@ libraries may independently retry interrupted operations. The kernel's readiness
 waiter retries its idempotent wait after interruption, using the restored sockets;
 it never replays a send or connect. Timers and resource restoration remain separate.
 
-Updated kernels and snapshot contract 15 require fresh snapshots. User handler
+Updated kernels and snapshot contract 16 require fresh snapshots. User handler
 registration rejects kernels without the complete async ABI handshake. This
 change needs no additional rootfs rebuild beyond the existing Python GIL fix.
 

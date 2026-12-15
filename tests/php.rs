@@ -1048,7 +1048,7 @@ async fn php_calls_a_guest_function() {
             .contains("Inf and NaN cannot be JSON encoded")
     );
     assert_eq!(sandbox.call("big", "10").await.unwrap().len(), 12);
-    for n in ["1100000", "71000"] {
+    for n in ["1100000", "280000"] {
         assert!(
             sandbox.call("big", n).await.is_err(),
             "a {n}-byte result did not fail the call"

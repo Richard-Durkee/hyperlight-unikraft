@@ -134,7 +134,7 @@ fn moves_blocks_larger_than_a_call() {
         "Array(Nullable(Float64))",
         "return [None, float('nan'), *range(n)]",
     );
-    // Some 3 MB of results, past the 64 KiB a guest function call carries, and quotes in the rows
+    // Some 3 MB of results, past the 256 KiB a host call carries, and quotes in the rows
     let n = 200_000u32;
     let output = serve(dir.path(), &block(&[n.to_le_bytes().to_vec()]));
     assert!(output.status.success(), "{}", stderr(&output));

@@ -584,7 +584,7 @@ os.close(fd)
 async fn maximum_results_share_batches_across_guest_threads() {
     let mut sandbox = python()
         .profile(true)
-        .async_host_function("large", |_| async { Ok("7".repeat(69_615)) })
+        .async_host_function("large", |_| async { Ok("7".repeat(266_223)) })
         .boot()
         .unwrap();
     sandbox.profile().reset();
@@ -593,8 +593,8 @@ async fn maximum_results_share_batches_across_guest_threads() {
 results, errors = [], []
 def work():
     try:
-        result = raw_call("large", capacity=69616)
-        assert result == b"7" * 69615, len(result)
+        result = raw_call("large", capacity=266224)
+        assert result == b"7" * 266223, len(result)
         results.append(len(result))
     except BaseException as e:
         errors.append(str(e))
@@ -622,19 +622,22 @@ os.close(fd)
         .unwrap()
         .parse()
         .unwrap();
-    assert_eq!(entries, 3, "{report}");
+    // 266,223-byte results, 12 bytes of framing each: 3 fit a batch of
+    // completions (1 MiB less a call's reserve and a receive buffer), so 32
+    // take 11 entries.
+    assert_eq!(entries, 11, "{report}");
 }
 
 #[tokio::test]
 async fn maximum_results_and_small_guest_buffers() {
     let mut sandbox = python()
-        .async_host_function("large", |_| async { Ok("7".repeat(69_615)) })
-        .async_host_function("too_large", |_| async { Ok("7".repeat(69_616)) })
+        .async_host_function("large", |_| async { Ok("7".repeat(266_223)) })
+        .async_host_function("too_large", |_| async { Ok("7".repeat(266_224)) })
         .boot()
         .unwrap();
     let code = format!(
         r#"{RAW_HOST_CALL}
-assert len(raw_call("large", capacity=69616)) == 69615
+assert len(raw_call("large", capacity=266224)) == 266223
 import errno
 try:
     raw_call("large", capacity=1)
@@ -745,13 +748,13 @@ errors = []
 def worker(i, length):
     try:
         data = bytes([65 + i]) * length
-        assert raw_call("echo", data, capacity=69616) == data
+        assert raw_call("echo", data, capacity=266224) == data
     except BaseException as e:
         errors.append(str(e))
-threads = [threading.Thread(target=worker, args=(i, 40000)) for i in range(4)]
+threads = [threading.Thread(target=worker, args=(i, 153000)) for i in range(4)]
 for t in threads: t.start()
 for t in threads: t.join()
-worker(5, 69580)
+worker(5, 266188)
 assert not errors, errors
 os.close(fd)
 "#
@@ -786,7 +789,7 @@ async fn yielding_batches_preserve_call_results_and_split_oversized_envelopes() 
             r#"{RAW_HOST_CALL}
 results = []
 def worker():
-    results.append(raw_call("echo", b"x" * 40000, capacity=69616))
+    results.append(raw_call("echo", b"x" * 40000, capacity=266224))
 def launch(size):
     global thread
     thread = threading.Thread(target=worker)
@@ -796,7 +799,7 @@ def launch(size):
         ))
         .await
         .unwrap();
-    for (size, combined) in [(10, true), (60000, false), (69614, false)] {
+    for (size, combined) in [(10, true), (230000, false), (266222, false)] {
         sandbox.profile().reset();
         let result = sandbox.call("launch", &size.to_string()).await.unwrap();
         assert_eq!(

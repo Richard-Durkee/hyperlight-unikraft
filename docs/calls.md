@@ -84,7 +84,7 @@ The CLI registers no host functions, so a host function call fails there. Use th
 
 - **Synchronous handlers** run on the thread driving the sandbox. Async handlers (below) park the calling guest thread instead. In Python, only the thread running the code or guest function can use its high-level host-call helper; others get a `RuntimeError`.
 - **Snapshots.** Functions belong to the sandbox, not the guest. A restored guest calls the functions of the builder that restored it, so different hosts can serve the same snapshot with different functions. One catch: a quickjs `host:` module is built the first time it is imported, so a snapshot taken after `import ... from "host:db"` keeps that module's exports.
-- **Limits.** A host function call's name and arguments together are at most 69,616 bytes (the 64 KiB the transport's pool is sized for, plus what rounding the pool up to whole pages leaves over), as is a guest function's result; what your function returns, at most 69,615, since the reply also says whether it succeeded. A longer reply reaches the guest as an error saying so. The empty name is reserved: it lists the registered functions.
+- **Limits.** A host function call's name and arguments together are at most 266,224 bytes (the 256 KiB the transport's pool is sized for, plus what rounding the pool up to whole pages leaves over), as is a guest function's result; what your function returns, at most 266,223, since the reply also says whether it succeeded. A longer reply reaches the guest as an error saying so. The empty name is reserved: it lists the registered functions.
 
 ### Async host functions
 
@@ -225,11 +225,11 @@ A guest function call is a `Call(function, input)` that the kernel queues on `/d
 
 The kernel and the host talk over Hyperlight's two virtqueues (VIRTIO packed rings in scratch memory). A host function call is one chain on the guest-to-host queue: the request, then a buffer for the reply. A guest function call arrives in 32 KiB buffers the kernel keeps posted on the host-to-guest queue, and its result goes back on the guest-to-host one. The kernel copies every message out of the pools, so it never holds a pool buffer past the call that used it.
 
-Hyperlight leaves the sizes to the host. hluk sets them in `apply_transport` in `src/lib.rs`: each half of the guest-to-host pool, request and reply, holds a 64 KiB payload plus framing (`HOST_CALL_MAX`), and the host-to-guest pool 32 buffers of 32 KiB, so a guest function call carries up to 1 MiB (`CALL_PAYLOAD_MAX` of its strings, a script say). A larger call fails with `Error::CallTooLarge` before it is sent. Queue depths keep Hyperlight's defaults. Measured on KVM with Python:
+Hyperlight leaves the sizes to the host. hluk sets them in `apply_transport` in `src/lib.rs`: each half of the guest-to-host pool, request and reply, holds a 256 KiB payload plus framing (`HOST_CALL_MAX`), and the host-to-guest pool 32 buffers of 32 KiB, so a guest function call carries up to 1 MiB (`CALL_PAYLOAD_MAX` of its strings, a script say). A larger call fails with `Error::CallTooLarge` before it is sent. Queue depths keep Hyperlight's defaults. Measured on KVM with Python:
 
 | Knob | Effect |
 |---|---|
-| Payload per host call (hostfs chunk) | 32 → 64 KiB: reads and writes about 40% faster. 256 KiB: about 15% more, for 0.8 MiB more pool per sandbox. 1 MiB: no further gain. |
+| hostfs chunk, with the payload per host call sized to match | 32 → 64 KiB: reads and writes about 40% faster. 256 KiB: about 15% more. 1 MiB: no further gain. hostfs still moves 64 KiB at a time; the 256 KiB payload is for sockets, and takes 384 KiB more pool per sandbox than a 64 KiB one. |
 | Host-to-guest buffer size (4, 16 or 72 KiB) | No measurable change, even for a 60 KB guest function call. |
 | Queue depths | Guest-to-host: one chain (a request and its reply buffer) at a time, so any depth of 2 or more serves; the kernel refuses less at boot. Host-to-guest: the kernel posts one buffer per descriptor, so the depth caps the largest guest function call; the default (32) posts the whole pool. |
 

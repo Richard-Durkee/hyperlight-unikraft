@@ -172,7 +172,7 @@ def client(value):
         with socket.create_connection(('127.0.0.1', port)) as s:
             assert s.getpeername()[1] == port
             assert s.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM
-            s.sendall(bytes([value]) * 150000)
+            s.sendall(bytes([value]) * 600000)
             s.shutdown(socket.SHUT_WR)
     except BaseException as e:
         errors.append(str(e))
@@ -184,8 +184,8 @@ def receive(s):
                 chunk = s.recv(65536)
                 if not chunk: break
                 data.extend(chunk)
-            assert len(data) == 150000, len(data)
-            assert data == bytes([data[0]]) * 150000
+            assert len(data) == 600000, len(data)
+            assert data == bytes([data[0]]) * 600000
             results.append(data[0])
     except BaseException as e:
         errors.append(str(e))

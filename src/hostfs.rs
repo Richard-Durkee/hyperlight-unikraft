@@ -186,7 +186,7 @@ macro_rules! register_fs {
 /// value via `GetHostFsChunkSize` at mount time — changing it here
 /// does not require a kernel rebuild.  64 KiB: over the virtqueues a
 /// 64 KiB chunk reads and writes about 40% faster than a 32 KiB one,
-/// and larger ones gain little for the pool memory they cost.
+/// and a 256 KiB one about 15% faster again (docs/calls.md).
 pub(crate) const CHUNK: usize = 64 * 1024;
 
 /// A listing's status and count, before its entries.
@@ -1366,8 +1366,10 @@ mod tests {
     #[test]
     fn directory_listing_stops_at_the_reply_budget() {
         let dir = tempfile::tempdir().unwrap();
-        // 100-byte names: about 670 fill a reply, so 2,000 overflow it.
-        for i in 0..2000 {
+        // 100-byte names, 103 bytes an entry: three replies' worth
+        // overflows one, whatever the pool size.
+        let files = 3 * (HOST_CALL_MAX / 103);
+        for i in 0..files {
             std::fs::write(dir.path().join(format!("{i:0100}")), "").unwrap();
         }
         let backend = DirBackend(Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap());
@@ -1378,7 +1380,7 @@ mod tests {
                 .map(|e| LIST_ENTRY_HDR + e.name.len())
                 .sum::<usize>();
         assert!(size > HOST_CALL_MAX, "the listing must still overflow");
-        assert!(listed.len() < 2000, "listed {} entries", listed.len());
+        assert!(listed.len() < files, "listed {} entries", listed.len());
         assert_eq!(
             listed.len(),
             HOST_CALL_MAX.saturating_sub(LIST_HDR) / 103 + 1

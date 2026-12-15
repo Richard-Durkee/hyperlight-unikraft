@@ -73,7 +73,7 @@ There is no FlatBuffer compatibility mode. Run `cargo test --test postcard` on
 Linux or macOS with a native C compiler to check the actual kernel and driver
 codecs against the pinned Hyperlight revision, including malformed inputs.
 
-`Call` carries a function name and an input. `call("greet", r#"{"name":"World"}"#)` asks the driver to run the guest's `greet` and send back its result with `hl_set_result()`. A driver opts in with `hl_driver_serve_calls()`. Without it, `hl_driver_run` fails a `Call` itself, so a callback written for `Exec` never runs a function name as code. A result is at most 69,616 bytes, what one host call carries; the kernel refuses a larger one and the call fails. [calls.md](calls.md) covers what each image does with a call.
+`Call` carries a function name and an input. `call("greet", r#"{"name":"World"}"#)` asks the driver to run the guest's `greet` and send back its result with `hl_set_result()`. A driver opts in with `hl_driver_serve_calls()`. Without it, `hl_driver_run` fails a `Call` itself, so a callback written for `Exec` never runs a function name as code. A result is at most 266,224 bytes, what one host call carries; the kernel refuses a larger one and the call fails. [calls.md](calls.md) covers what each image does with a call.
 
 ## Host functions
 
@@ -83,7 +83,7 @@ Call it from the thread serving the call. The node, dotnet-jit and java runtimes
 
 ## The environment
 
-`hluk run --env GREETING="it's me"` reaches the guest as the entry `GREETING=it's me` from `HLCALL_IOC_GETENV`.  Only the embedder's variables travel this way; what the image's runtime sets for itself stays, unless the embedder sets the same key, which then wins.  Together, with a separator after each, they must fit one host call: under 69,616 bytes, since the kernel fetches them with one.  [`hl_env.h`](../drivers/hl_env.h) sets the C side's environment (`putenv()`, for the variables that changed) and hands each variable to the runtime: Python sets `os.environ["GREETING"]` through the C API, PHP `$_SERVER` and `$_ENV`, and bash, whose shell is a separate process fed with source, gets `export GREETING='it'\''s me'` in front of the call, quoted so the shell takes the value as it is.  A variable the embedder removed stays set in the guest, except under the `python`, `python-shell` and `agent` drivers, which unset it, or put back the image's own value if it had one, before the next call.
+`hluk run --env GREETING="it's me"` reaches the guest as the entry `GREETING=it's me` from `HLCALL_IOC_GETENV`.  Only the embedder's variables travel this way; what the image's runtime sets for itself stays, unless the embedder sets the same key, which then wins.  Together, with a separator after each, they must fit one host call: under 266,224 bytes, since the kernel fetches them with one.  [`hl_env.h`](../drivers/hl_env.h) sets the C side's environment (`putenv()`, for the variables that changed) and hands each variable to the runtime: Python sets `os.environ["GREETING"]` through the C API, PHP `$_SERVER` and `$_ENV`, and bash, whose shell is a separate process fed with source, gets `export GREETING='it'\''s me'` in front of the call, quoted so the shell takes the value as it is.  A variable the embedder removed stays set in the guest, except under the `python`, `python-shell` and `agent` drivers, which unset it, or put back the image's own value if it had one, before the next call.
 
 ## Snapshots
 

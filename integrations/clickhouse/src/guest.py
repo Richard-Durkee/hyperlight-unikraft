@@ -8,7 +8,7 @@
 #
 # A block's rows and results cross as JSON text through host function
 # calls, in pieces, as a guest function call's input and result are bounded
-# by the transport (some 64 KiB) and a block is not.
+# by the transport (some 256 KiB) and a block is not.
 #
 # The host checks each result against the return type, so the guest only
 # converts what JSON cannot carry as it is: the floats that are not finite,
@@ -30,13 +30,13 @@ import unicodedata
 import hyperlight
 
 
-# Bytes of a piece of results once quoted again as the host function's argument, within the 69,620 its name and
+# Bytes of a piece of results once quoted again as the host function's argument, within the 266,224 its name and
 # arguments may take (docs/calls.md, "Limits")
 _PIECE_BYTES = 65000
 
 _FLOATS = ("Float32", "Float64")
 
-# The most an error's JSON may take, within the 69,620 bytes a host function call's name and arguments may (see
+# The most an error's JSON may take, within the 266,224 bytes a host function call's name and arguments may (see
 # docs/calls.md, "Limits")
 _ERROR_BYTES = 60000
 

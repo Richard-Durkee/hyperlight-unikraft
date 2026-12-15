@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - `AppSandbox::restore` puts back the network policy the sandbox was booted with and forgets the DNS answers recorded since, as a guest booted from the snapshot would have none (#368). A guest that kept an address in memory from before the snapshot must ask DNS for it again under an allow list or a filter.
+- One host call carries 266,224 bytes, up from 69,616: the guest-to-host pool holds a 256 KiB payload. A socket `send` or `recv` with a buffer that large moves about that much per host call, so a bulk receive takes about a quarter of the VM exits; console writes, a host function's arguments and result, a guest function's result and the environment may be that large too. Files still move in 64 KiB chunks. The pool takes 384 KiB more per sandbox, and the kernel buffers sized from it grow too: about 2 MiB more in all. Snapshots saved by an earlier release are refused (`SNAPSHOT_CONTRACT` 16); save them again.
 
 ## [v0.22.1]
 

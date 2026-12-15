@@ -499,15 +499,15 @@ const MSG_OVERHEAD: usize = hyperlight_common::transport::MsgHeader::SIZE + 4096
 
 /// Pages in each half of the guest-to-host pool.  The guest splits the
 /// pool in two, a host call's request and its reply, and each half
-/// carries a 64 KiB payload (a file or socket transfer) plus
+/// carries a 256 KiB payload (a file or socket transfer) plus
 /// [`MSG_OVERHEAD`].  Hyperlight's default pool (12 pages) is too small
 /// for that.
-const G2H_HALF_PAGES: usize = (64 * 1024 + MSG_OVERHEAD).div_ceil(PAGE_SIZE);
+const G2H_HALF_PAGES: usize = (256 * 1024 + MSG_OVERHEAD).div_ceil(PAGE_SIZE);
 const G2H_POOL_PAGES: usize = 2 * G2H_HALF_PAGES;
 
 /// Largest payload of one host call, in either direction: exactly what
 /// the guest computes from the pool geometry (`hl_hcall_max_payload()`
-/// in `plat/hyperlight/hcall.c`), 69,616 bytes. The host decides it
+/// in `plat/hyperlight/hcall.c`), 266,224 bytes. The host decides it
 /// alone, through the pool sizes, and the guest sizes every transfer
 /// buffer from it.  So a guest never sends more than this, and the host
 /// functions that hand back data (`fs_*` reads and listings,
@@ -544,7 +544,7 @@ const H2G_POOL_PAGES: usize = H2G_BUFFERS * H2G_BUFFER_SIZE / PAGE_SIZE;
 pub const CALL_PAYLOAD_MAX: usize = GUEST_CALL_MAX - 4096;
 
 const _: () = {
-    assert!(HOST_CALL_MAX >= 64 * 1024);
+    assert!(HOST_CALL_MAX >= 256 * 1024);
     // A guest function call can be as large as a host call's whole
     // message (the kernel sizes `/dev/hlcall` buffers, which also take
     // host call replies, from the larger of the two).

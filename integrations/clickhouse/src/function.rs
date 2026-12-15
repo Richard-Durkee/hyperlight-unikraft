@@ -26,7 +26,7 @@ const GUEST: &str = include_str!("guest.py");
 const BLOCK: &str = "_clickhouse_block";
 
 /// How much of a block's rows each `clickhouse.input` call hands the
-/// guest, quoted as the JSON string it returns: within the 69,619 bytes a
+/// guest, quoted as the JSON string it returns: within the 266,223 bytes a
 /// host function's result may take (docs/calls.md, "Limits").
 const PIECE_BYTES: usize = 64 * 1024;
 

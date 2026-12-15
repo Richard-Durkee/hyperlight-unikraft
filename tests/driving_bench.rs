@@ -227,7 +227,7 @@ def burst(n, size):
     def work(i):
         try:
             data = bytes([65 + i % 26]) * size
-            assert raw_call("ready", data, capacity=69616) == data
+            assert raw_call("ready", data, capacity=266224) == data
         except BaseException as e:
             errors.append(str(e))
     threads = [threading.Thread(target=work, args=(i,)) for i in range(n)]
