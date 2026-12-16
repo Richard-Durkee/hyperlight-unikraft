@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `SandboxBuilder::async_host_function_bytes` registers a host function that returns raw bytes instead of text, for guest programs that fetch file or object data from the host, and `HOST_FUNCTION_REPLY_MAX` says how many fit in one call.
 - `AppSandbox::set_network_policy` gives a sandbox reused across restores a policy per run (#368): set after the restore that starts a run, it decides that run's connects, sends and DNS questions, with nothing learned from earlier runs, and `Error::NetworkDisabled` for a sandbox booted without a network.
 
 ### Changed

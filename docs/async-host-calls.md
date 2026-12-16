@@ -27,7 +27,7 @@ host call. The completion batch version remains 1.
 
 | Tag | Payload | Meaning |
 | --- | --- | --- |
-| 0 | UTF-8 bytes | Immediate success |
+| 0 | UTF-8 bytes, or any bytes from a function registered with `async_host_function_bytes` | Immediate success |
 | 1 | UTF-8 bytes | Immediate error |
 | 2 | nonzero little-endian u64 | Pending request ID (exactly 9 bytes total) |
 

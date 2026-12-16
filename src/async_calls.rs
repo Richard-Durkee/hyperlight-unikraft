@@ -37,7 +37,7 @@ pub(crate) enum Wake {
     Timer,
 }
 pub(crate) type Handler =
-    Arc<dyn Fn(String) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+    Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync>;
 
 struct CancelCleanup(
     Option<Box<dyn FnOnce() + Send>>,

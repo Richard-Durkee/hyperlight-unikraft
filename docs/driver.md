@@ -77,7 +77,7 @@ codecs against the pinned Hyperlight revision, including malformed inputs.
 
 ## Host functions
 
-`hl_host_call("math.add", "[2,3]", ...)` runs the embedder's `math.add` and returns 0 with its result, 1 with its error message, or -1 if the call couldn't be made (no call in flight, or a host without `HostCall`). Every embedder function travels as one host function, `HostCall(name, args)`, which the library dispatches by name, so a new function needs no kernel change. The bytes pass through untouched; the drivers use JSON. The empty name lists the registered functions, one per line.
+`hl_host_call("math.add", "[2,3]", ...)` runs the embedder's `math.add` and returns 0 with its result, 1 with its error message, or -1 if the call couldn't be made (no call in flight, or a host without `HostCall`). Every embedder function travels as one host function, `HostCall(name, args)`, which the library dispatches by name, so a new function needs no kernel change. The bytes pass through untouched; the drivers use JSON, and a function registered with `async_host_function_bytes` can return any bytes ([calls.md](calls.md)). The empty name lists the registered functions, one per line.
 
 Call it from the thread serving the call. The node, dotnet-jit and java runtimes are child processes, so the child sends each host function call up its pipe and the driver makes it.
 

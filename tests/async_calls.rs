@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hyperlight_unikraft::{Error, NetworkPolicy, SandboxBuilder};
+use hyperlight_unikraft::{Error, HOST_FUNCTION_REPLY_MAX, NetworkPolicy, SandboxBuilder};
 
 mod common;
 use common::RAW_HOST_CALL;
@@ -1256,4 +1256,36 @@ async fn timer_snapshots_restore_between_async_steps() {
         Yield::Blocked { until: None }
     );
     sandbox.run("print('new timeline')").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_bytes_function_returns_what_is_not_text() {
+    let mut sandbox = python()
+        .async_host_function_bytes("bytes", |args| async move {
+            let len: usize = args.parse().map_err(|_| format!("bad length {args:?}"))?;
+            Ok((0..len).map(|i| (i % 251) as u8 ^ 0x80).collect())
+        })
+        .boot()
+        .unwrap();
+    let max = HOST_FUNCTION_REPLY_MAX;
+    let script = format!(
+        r#"{RAW_HOST_CALL}
+def want(n):
+    return (bytes(i % 251 ^ 0x80 for i in range(251)) * (n // 251 + 1))[:n]
+for n in (0, 1, 4096, {max}):
+    assert raw_call("bytes", str(n).encode(), {max} + 1) == want(n), n
+for bad, why in (({max} + 1, b"exceeds"), ("x", b"bad length")):
+    try:
+        raw_call("bytes", str(bad).encode())
+    except AssertionError as error:
+        assert error.args[0][0] == 1, error
+        assert why in error.args[0], error
+    else:
+        raise RuntimeError(bad)
+"#
+    );
+    tokio::time::timeout(Duration::from_secs(30), sandbox.run(script))
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{error}: {}", sandbox.drain_output()));
 }

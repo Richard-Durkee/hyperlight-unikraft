@@ -212,10 +212,22 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub type HostFunction =
     Arc<dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static>;
 
+/// The handler of a function that returns text, which travels as bytes.
 fn closure_handler<F, Fut>(function: F) -> async_calls::Handler
 where
     F: Fn(String) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
+{
+    bytes_handler(move |args| {
+        let call = function(args);
+        async move { call.await.map(String::into_bytes) }
+    })
+}
+
+fn bytes_handler<F, Fut>(function: F) -> async_calls::Handler
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::result::Result<Vec<u8>, String>> + Send + 'static,
 {
     Arc::new(move |args| Box::pin(function(args)))
 }
@@ -258,16 +270,17 @@ fn dispatch_host_call(
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>()
-            .join("\n"))
+            .join("\n")
+            .into_bytes())
     } else {
         match (table.get(name), std::str::from_utf8(args)) {
             (Some(function), Ok(args)) => {
                 let function = function.clone();
-                let handler = closure_handler(move |args: String| {
+                let handler = bytes_handler(move |args: String| {
                     let function = function.clone();
                     async move {
                         match function {
-                            RegisteredHostFunction::Sync(f) => f(&args),
+                            RegisteredHostFunction::Sync(f) => f(&args).map(String::into_bytes),
                             RegisteredHostFunction::Async(f) => f(args).await,
                         }
                     }
@@ -290,30 +303,31 @@ fn dispatch_host_call(
     encode_host_reply(name, reply)
 }
 
-fn encode_host_reply(name: &str, reply: std::result::Result<String, String>) -> Vec<u8> {
+fn encode_host_reply(name: &str, reply: std::result::Result<Vec<u8>, String>) -> Vec<u8> {
     let shown = || name.chars().take(128).collect::<String>();
-    let (tag, text) = match reply {
-        Ok(text) => (HOST_CALL_OK, text),
-        Err(message) => (HOST_CALL_ERR, message),
+    let (tag, body) = match reply {
+        Ok(body) => (HOST_CALL_OK, body),
+        Err(message) => (HOST_CALL_ERR, message.into_bytes()),
     };
     // A reply the guest's buffer cannot take would be refused by the
     // kernel, and the call fail with nothing to say why; it becomes an
     // error the guest can report instead.
-    let (tag, text) = if text.len() + 1 > HOST_CALL_MAX {
+    let (tag, body) = if body.len() + 1 > HOST_CALL_MAX {
         (
             HOST_CALL_ERR,
             format!(
                 "{}: a {}-byte result exceeds the {HOST_CALL_MAX}-byte host call limit",
                 shown(),
-                text.len()
-            ),
+                body.len()
+            )
+            .into_bytes(),
         )
     } else {
-        (tag, text)
+        (tag, body)
     };
-    let mut out = Vec::with_capacity(text.len() + 1);
+    let mut out = Vec::with_capacity(body.len() + 1);
     out.push(tag);
-    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(&body);
     out
 }
 
@@ -515,6 +529,10 @@ const G2H_POOL_PAGES: usize = 2 * G2H_HALF_PAGES;
 /// data and what comes with it; the kernel refuses a larger result rather
 /// than cut it short.
 pub(crate) const HOST_CALL_MAX: usize = G2H_HALF_PAGES * PAGE_SIZE - MSG_OVERHEAD;
+
+/// The most bytes a host function can return in one call: what one host
+/// call carries, less the byte that says whether it succeeded.
+pub const HOST_FUNCTION_REPLY_MAX: usize = HOST_CALL_MAX - 1;
 
 /// The largest guest function call, in bytes: a script, inline code or a
 /// call's input.  The kernel sizes its call buffers from the host-to-guest
@@ -2764,6 +2782,26 @@ impl SandboxBuilder {
         self.host_functions.insert(
             name.into(),
             RegisteredHostFunction::Async(closure_handler(function)),
+        );
+        self
+    }
+
+    /// [`async_host_function`](Self::async_host_function) for a function
+    /// that returns raw bytes: file or object data, a record batch.
+    ///
+    /// The bytes reach the guest as they are, at most
+    /// [`HOST_FUNCTION_REPLY_MAX`] of them in one call. The JSON helpers
+    /// of the runtime images cannot read such a reply: it is for a guest
+    /// program that makes the call itself, with `hl_host_call()` or
+    /// `HLCALL_IOC_HOSTCALL` (`docs/calls.md`).
+    pub fn async_host_function_bytes<F, Fut>(mut self, name: impl Into<String>, function: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = std::result::Result<Vec<u8>, String>> + Send + 'static,
+    {
+        self.host_functions.insert(
+            name.into(),
+            RegisteredHostFunction::Async(bytes_handler(function)),
         );
         self
     }

@@ -127,6 +127,15 @@ async calls at such a boundary without disturbing the
 original work. Restored unfinished calls fail with ioctl `EINTR`, not an ordinary
 JSON host error. Python's helper surfaces this as `RuntimeError`.
 
+`async_host_function_bytes` is the same for a function that returns raw bytes
+(`Result<Vec<u8>, String>`): file or object data, a record batch. Its arguments
+are still text. The runtime images' helpers convert replies from JSON and cannot
+read one, so it is for a guest program that makes the call itself. A C program
+can use `hl_host_call()` ([driver.md](driver.md#host-functions)). One that issues
+`HLCALL_IOC_HOSTCALL` gets a status byte before the data: 0, or 1 when the rest
+is an error message. So its buffer needs one byte more than the data, which is at
+most `HOST_FUNCTION_REPLY_MAX` bytes.
+
 Closure registrations need no changes. Restore never invokes their factories;
 the guest/application decides whether retrying is safe. There are no restore
 hooks or saved request descriptors. Future state and captured resources are not
