@@ -352,13 +352,13 @@ async fn filesystem_reads_park_independently_without_blocking_the_executor() {
     use futures::StreamExt;
     use std::time::Duration;
 
-    let memory = Memory::new(512 * 1024);
+    let memory = Memory::new(2 * 1024 * 1024);
     memory
-        .write("a", Some(0), &vec![b'a'; 150_000])
+        .write("a", Some(0), &vec![b'a'; 700_000])
         .await
         .unwrap();
     memory
-        .write("b", Some(0), &vec![b'b'; 150_000])
+        .write("b", Some(0), &vec![b'b'; 700_000])
         .await
         .unwrap();
     let (entered, mut entries) = futures::channel::mpsc::unbounded();
@@ -390,7 +390,7 @@ import threading
 results = []
 def read(name):
     with open('/mnt/mem/' + name, 'rb') as f:
-        results.append(f.read() == name.encode() * 150000)
+        results.append(f.read() == name.encode() * 700000)
 threads = [threading.Thread(target=read, args=(name,)) for name in ('a', 'b')]
 for t in threads: t.start()
 for t in threads: t.join()

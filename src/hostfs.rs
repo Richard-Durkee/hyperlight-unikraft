@@ -184,10 +184,11 @@ macro_rules! register_fs {
 
 /// Maximum bytes per read/write host call.  The guest queries this
 /// value via `GetHostFsChunkSize` at mount time — changing it here
-/// does not require a kernel rebuild.  64 KiB: over the virtqueues a
-/// 64 KiB chunk reads and writes about 40% faster than a 32 KiB one,
-/// and a 256 KiB one about 15% faster again (docs/calls.md).
-pub(crate) const CHUNK: usize = 64 * 1024;
+/// does not require a kernel rebuild, but a snapshot keeps the value it
+/// was made with, so it needs a new `SNAPSHOT_CONTRACT` (build.rs).
+/// 256 KiB reads and writes about 15% faster than 64 KiB over the
+/// virtqueues, and 1 MiB no faster than 256 KiB (docs/calls.md).
+pub(crate) const CHUNK: usize = 256 * 1024;
 
 /// A listing's status and count, before its entries.
 const LIST_HDR: usize = 8;
@@ -322,7 +323,7 @@ impl DirEntry {
 /// `fstab_entries`).
 ///
 /// The guest has no handles: every read and write names its path and offset, and a
-/// large transfer is many calls of at most 64 KiB. A directory is read by
+/// large transfer is many calls of at most 256 KiB. A directory is read by
 /// calling [`list`](Self::list) once per entry, taking the next entry of
 /// each listing by its position, so a listing must come back in the same
 /// order while the directory is unchanged, and a large directory costs

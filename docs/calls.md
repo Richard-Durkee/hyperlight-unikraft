@@ -229,7 +229,7 @@ Hyperlight leaves the sizes to the host. hluk sets them in `apply_transport` in 
 
 | Knob | Effect |
 |---|---|
-| hostfs chunk, with the payload per host call sized to match | 32 → 64 KiB: reads and writes about 40% faster. 256 KiB: about 15% more. 1 MiB: no further gain. hostfs still moves 64 KiB at a time; the 256 KiB payload is for sockets, and takes 384 KiB more pool per sandbox than a 64 KiB one. |
+| hostfs chunk, with the payload per host call sized to match | 32 → 64 KiB: reads and writes about 40% faster. 256 KiB, the size in use: about 15% more. 1 MiB: no further gain. The 256 KiB payload takes 384 KiB more pool per sandbox than a 64 KiB one. |
 | Host-to-guest buffer size (4, 16 or 72 KiB) | No measurable change, even for a 60 KB guest function call. |
 | Queue depths | Guest-to-host: one chain (a request and its reply buffer) at a time, so any depth of 2 or more serves; the kernel refuses less at boot. Host-to-guest: the kernel posts one buffer per descriptor, so the depth caps the largest guest function call; the default (32) posts the whole pool. |
 

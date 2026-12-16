@@ -1,6 +1,6 @@
 """Large file I/O — exercises chunked hostfs reads and writes.
 
-Writes and reads back data larger than a single transfer chunk (64 KiB)
+Writes and reads back data larger than a single transfer chunk (256 KiB)
 to verify that multi-chunk I/O works end-to-end.  The host's virtqueue
 pools must hold at least one chunk plus FlatBuffer overhead; this test
 catches silent failures from undersized pools.
@@ -11,8 +11,8 @@ import os
 MOUNT = "/mnt/host"
 PATH = os.path.join(MOUNT, "large.bin")
 
-# 192 KiB — three full 64 KiB chunks.
-SIZE = 192 * 1024
+# Two full 256 KiB chunks and part of a third.
+SIZE = 2 * 256 * 1024 + 100_000
 PATTERN = b"ABCDEFGHIJKLMNOP"  # 16 bytes, repeats evenly into SIZE
 data = PATTERN * (SIZE // len(PATTERN))
 assert len(data) == SIZE
